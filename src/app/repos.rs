@@ -12,6 +12,8 @@ impl RapidGit {
         let p = palette(ui);
         let width = ui.available_width().min(820.0);
         let left = (ui.available_width() - width) / 2.0;
+        // La liste descend jusqu'au bas de la fenêtre.
+        let bottom = ui.max_rect().bottom();
         ui.add_space(28.0);
         ui.horizontal(|ui| {
             ui.add_space(left);
@@ -44,7 +46,13 @@ impl RapidGit {
                 });
                 ui.label(RichText::new("Choisis un dossier, ou glisse-le dans la fenêtre.").color(p.dim));
                 ui.add_space(14.0);
-                ScrollArea::vertical().id_salt("depots").auto_shrink(false).show(ui, |ui| {
+                let height = (bottom - ui.cursor().top() - 16.0).max(160.0);
+                ScrollArea::vertical()
+                    .id_salt("depots")
+                    .auto_shrink(false)
+                    .max_height(height)
+                    .min_scrolled_height(height)
+                    .show(ui, |ui| {
                     for path in &self.recents {
                         let current = self.open.as_ref().is_some_and(|o| &o.repo.root == path);
                         let fill = if current { p.select } else { p.panel };

@@ -130,7 +130,7 @@ impl RapidGit {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let can = idle && open.checked_count > 0 && open.status.operation != Operation::Other;
                     ui.add_enabled_ui(can, |ui| {
-                        ui.menu_button(RichText::new("⋯").size(16.0), |ui| {
+                        ui.menu_button(super::widgets::dots(), |ui| {
                             let n = open.checked_count;
                             if ui.button(format!("Annuler les changements des {n} fichiers cochés…")).clicked() {
                                 let checked: Vec<Entry> = open

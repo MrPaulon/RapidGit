@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{self, Align, Button, Color32, FontId, Layout, Rect, RichText, Sense, Ui, vec2};
+use eframe::egui::{self, Align, Atom, Button, Color32, FontId, Layout, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
 
 use super::theme::{Palette, palette};
 use crate::git::{Change, Entry};
@@ -21,6 +21,25 @@ pub fn action_button(ui: &mut Ui, text: &str, enabled: bool, primary: bool) -> e
         button = button.fill(fill);
     }
     ui.add_enabled(enabled, button)
+}
+
+/// Chevron des menus déroulants, dessiné : il ne dépend d'aucune police.
+pub fn chevron() -> Atom<'static> {
+    Atom::paint(vec2(10.0, 10.0), |ui, args| {
+        let r = Rect::from_center_size(args.rect.center(), vec2(8.0, 4.5));
+        let points = vec![r.left_top(), pos2(r.center().x, r.bottom()), r.right_top()];
+        ui.painter().add(Shape::line(points, Stroke::new(1.5, args.fallback_text_color)));
+    })
+}
+
+/// Les trois points d'un menu « plus d'actions », dessinés eux aussi.
+pub fn dots() -> Atom<'static> {
+    Atom::paint(vec2(16.0, 16.0), |ui, args| {
+        let c = args.rect.center();
+        for dx in [-5.0, 0.0, 5.0] {
+            ui.painter().circle_filled(pos2(c.x + dx, c.y), 1.6, args.fallback_text_color);
+        }
+    })
 }
 
 pub fn centered_message(ui: &mut Ui, title: &str, detail: &str) {

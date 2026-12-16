@@ -4,7 +4,7 @@ use eframe::egui::{self, Align, Frame, Layout, Margin, Panel, RichText, ScrollAr
 
 use super::dialogs::Dialog;
 use super::theme::palette;
-use super::widgets::{action_button, repo_name};
+use super::widgets::{action_button, chevron, dots, repo_name};
 use super::{Action, RapidGit};
 use crate::git::{ErrorKind, Operation};
 use crate::worker::JobKind;
@@ -18,7 +18,7 @@ impl RapidGit {
                 Some(o) => repo_name(&o.repo.root),
                 None => "Ouvrir un dépôt".into(),
             };
-            ui.menu_button(RichText::new(format!("{name}  ⏷")).strong().size(15.0), |ui| {
+            ui.menu_button((RichText::new(name).strong().size(15.0), chevron()), |ui| {
                 ui.set_min_width(340.0);
                 if ui.button("Ouvrir un dossier…").clicked() {
                     actions.push(Action::Pick);
@@ -58,7 +58,7 @@ impl RapidGit {
             let st = &open.status;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let idle = self.running.is_none() && open.loaded;
-                ui.menu_button(RichText::new("⋯").size(18.0), |ui| {
+                ui.menu_button(dots(), |ui| {
                     ui.set_min_width(260.0);
                     let changes = !st.entries.is_empty() && st.operation == Operation::None;
                     if ui
@@ -131,11 +131,11 @@ impl RapidGit {
         }
         ui.label(RichText::new("sur").color(p.dim));
         let label = match &open.status.branch {
-            Some(b) => RichText::new(format!("{b}  ⏷")).strong(),
-            None => RichText::new("HEAD détachée  ⏷").color(p.amber),
+            Some(b) => RichText::new(b).strong(),
+            None => RichText::new("HEAD détachée").color(p.amber),
         };
         let idle = self.running.is_none();
-        let menu = ui.menu_button(label, |ui| {
+        let menu = ui.menu_button((label, chevron()), |ui| {
             ui.set_min_width(320.0);
             ui.add(
                 TextEdit::singleline(&mut open.branch_filter)

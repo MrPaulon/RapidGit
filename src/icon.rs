@@ -94,6 +94,29 @@ pub fn png(size: u32) -> Vec<u8> {
     out
 }
 
+/// Fichier ICO (une image PNG par taille), que `build.rs` intègre à
+/// l'exécutable Windows : c'est cette icône qu'affichent l'Explorateur, les
+/// raccourcis et la barre des tâches.
+pub fn ico(sizes: &[u32]) -> Vec<u8> {
+    let images: Vec<Vec<u8>> = sizes.iter().map(|&s| png(s)).collect();
+    let mut out = vec![0, 0, 1, 0];
+    out.extend((sizes.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * sizes.len() as u32;
+    for (&size, image) in sizes.iter().zip(&images) {
+        let side = if size >= 256 { 0 } else { size as u8 };
+        out.extend([side, side, 0, 0]);
+        out.extend(1u16.to_le_bytes()); // plans
+        out.extend(32u16.to_le_bytes()); // bits par pixel
+        out.extend((image.len() as u32).to_le_bytes());
+        out.extend(offset.to_le_bytes());
+        offset += image.len() as u32;
+    }
+    for image in images {
+        out.extend(image);
+    }
+    out
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &byte in data {
