@@ -239,3 +239,194 @@ fn annulation_et_erreurs_d_ouverture() {
     let empty = tempfile::tempdir().unwrap();
     assert!(Repo::open(empty.path()).unwrap_err().contains("pas un dépôt"));
 }
+
+#[test]
+fn annuler_les_changements() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(t.path());
+    for n in ["m", "s", "r", "x"] {
+        fs::write(t.path().join(n), format!("{n}\n")).unwrap();
+    }
+    commit_all(&repo, "base");
+    fs::write(t.path().join("m"), "changé\n").unwrap();
+    fs::remove_file(t.path().join("s")).unwrap();
+    sh(t.path(), &["mv", "r", "r2"]);
+    fs::write(t.path().join("x"), "indexé\n").unwrap();
+    sh(t.path(), &["add", "x"]);
+    fs::write(t.path().join("neuf"), "n\n").unwrap();
+    fs::write(t.path().join("indexé-neuf"), "n\n").unwrap();
+    sh(t.path(), &["add", "indexé-neuf"]);
+
+    let st = repo.status(false).unwrap();
+    assert_eq!(st.entries.len(), 6);
+    repo.discard(&st.entries, st.unborn).unwrap();
+    assert!(repo.status(false).unwrap().entries.is_empty());
+    for n in ["m", "s", "r", "x"] {
+        assert_eq!(fs::read_to_string(t.path().join(n)).unwrap(), format!("{n}\n"));
+    }
+    assert!(!t.path().join("neuf").exists() && !t.path().join("r2").exists());
+}
+
+#[test]
+fn commit_de_lignes_choisies() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(t.path());
+    let base: String = (1..=30).map(|i| format!("ligne {i}\r\n")).collect();
+    fs::write(t.path().join("f"), &base).unwrap();
+    fs::write(t.path().join("autre"), "a\n").unwrap();
+    commit_all(&repo, "base");
+    let changed = base.replace("ligne 2\r\n", "deux\r\n").replace("ligne 28\r\n", "vingt-huit\r\n");
+    fs::write(t.path().join("f"), &changed).unwrap();
+    fs::write(t.path().join("autre"), "b\n").unwrap();
+
+    let st = repo.status(false).unwrap();
+    let f = pick(&st, &["f"]).remove(0);
+    let d = repo.diff(&f, false).unwrap();
+    // On écarte le second bloc (ligne 28).
+    let second = d.lines.iter().rposition(|l| l.kind == Kind::Hunk).unwrap();
+    let excluded: std::collections::HashSet<usize> = d.hunk_changes(second).collect();
+    let patch = d.partial_patch(&excluded).unwrap();
+    let autre = pick(&st, &["autre"]);
+    repo.commit_ext(&autre, &[Partial { entry: f, patch }], false, "partiel", "", st.operation, false).unwrap();
+
+    let head = sh(t.path(), &["show", "HEAD:f"]);
+    assert!(head.contains("deux") && head.contains("ligne 28") && !head.contains("vingt-huit"));
+    assert_eq!(sh(t.path(), &["show", "HEAD:autre"]), "b");
+    // Le reste attend sur le disque, l'index suit le commit.
+    assert_eq!(fs::read_to_string(t.path().join("f")).unwrap(), changed);
+    let st = repo.status(false).unwrap();
+    assert_eq!(st.entries.iter().map(|e| (e.name.as_str(), e.staged)).collect::<Vec<_>>(), [("f", false)]);
+    assert!(!t.path().join(".git/rapidgit-index").exists());
+}
+
+#[test]
+fn modifier_le_dernier_commit() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(t.path());
+    fs::write(t.path().join("a"), "1\n").unwrap();
+    commit_all(&repo, "premier");
+    fs::write(t.path().join("a"), "2\n").unwrap();
+    commit_all(&repo, "faute de frappe");
+    assert_eq!(repo.last_message().unwrap(), "faute de frappe");
+    repo.commit_ext(&[], &[], false, "corrigé", "détail", Operation::None, true).unwrap();
+    assert_eq!(sh(t.path(), &["log", "-1", "--format=%B"]), "corrigé\n\ndétail");
+    fs::write(t.path().join("b"), "oubli\n").unwrap();
+    let st = repo.status(false).unwrap();
+    repo.commit_ext(&st.entries, &[], true, "corrigé", "", st.operation, true).unwrap();
+    assert_eq!(sh(t.path(), &["rev-list", "--count", "HEAD"]), "2");
+    assert_eq!(files_in_head(t.path()), "M\ta\nA\tb");
+}
+
+#[test]
+fn branches_creation_changement_suppression() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(t.path());
+    fs::write(t.path().join("a"), "1\n").unwrap();
+    commit_all(&repo, "base");
+    assert!(repo.create_branch("pas valide..").unwrap_err().contains("pas un nom"));
+    repo.create_branch("essai").unwrap();
+    fs::write(t.path().join("a"), "2\n").unwrap();
+    commit_all(&repo, "sur essai");
+    let names: Vec<_> = repo.branches().unwrap().into_iter().map(|b| (b.name, b.current)).collect();
+    assert!(names.contains(&("essai".into(), true)) && names.contains(&("main".into(), false)));
+
+    repo.switch("main", false).unwrap();
+    assert_eq!(repo.status(false).unwrap().branch.as_deref(), Some("main"));
+    let err = repo.delete_branch("essai", false).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::NotMerged);
+    repo.delete_branch("essai", true).unwrap();
+    assert!(repo.branches().unwrap().iter().all(|b| b.name != "essai"));
+
+    // Changement de branche qui écraserait un fichier modifié.
+    repo.create_branch("autre").unwrap();
+    fs::write(t.path().join("a"), "3\n").unwrap();
+    commit_all(&repo, "sur autre");
+    fs::write(t.path().join("a"), "local\n").unwrap();
+    assert_eq!(repo.switch("main", false).unwrap_err().kind, ErrorKind::WouldOverwrite);
+}
+
+#[test]
+fn stash_et_gitignore() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(t.path());
+    fs::write(t.path().join("a"), "1\n").unwrap();
+    commit_all(&repo, "base");
+    fs::write(t.path().join("a"), "2\n").unwrap();
+    fs::write(t.path().join("neuf"), "n\n").unwrap();
+    repo.stash().unwrap();
+    let st = repo.status(false).unwrap();
+    assert_eq!((st.entries.len(), st.stashes), (0, 1));
+    repo.stash_pop().unwrap();
+    let st = repo.status(false).unwrap();
+    assert_eq!((st.entries.len(), st.stashes), (2, 0));
+
+    fs::create_dir_all(t.path().join("build/sous")).unwrap();
+    fs::write(t.path().join("build/sous/x.o"), "").unwrap();
+    fs::write(t.path().join("[a]*.log"), "").unwrap();
+    let st = repo.status(false).unwrap();
+    let obj = pick(&st, &["build/sous/x.o"]).remove(0);
+    assert_eq!(ignore_pattern(&obj.path, IgnoreKind::Folder).as_deref(), Some("/build/sous/"));
+    assert_eq!(ignore_pattern(&obj.path, IgnoreKind::Extension).as_deref(), Some("*.o"));
+    let log = pick(&st, &["[a]*.log"]).remove(0);
+    let pattern = ignore_pattern(&log.path, IgnoreKind::File).unwrap();
+    repo.ignore(&pattern).unwrap();
+    repo.ignore(&pattern).unwrap();
+    repo.ignore("/build/").unwrap();
+    assert_eq!(fs::read_to_string(t.path().join(".gitignore")).unwrap().lines().count(), 2);
+    let names: Vec<_> = repo.status(false).unwrap().entries.into_iter().map(|e| e.name).collect();
+    assert_eq!(names, [".gitignore", "a", "neuf"]);
+}
+
+#[test]
+fn historique_et_contenu_d_un_commit() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, _) = pair(t.path());
+    let repo = Repo::open(&a).unwrap();
+    fs::write(a.join("f.txt"), "2\n").unwrap();
+    fs::write(a.join("g.txt"), "g\n").unwrap();
+    commit_all(&repo, "deuxième\n\ncorps");
+    let log = repo.log(10).unwrap();
+    assert_eq!(log.iter().map(|c| (c.summary.as_str(), c.local_only)).collect::<Vec<_>>(), [("deuxième", true), ("premier", false)]);
+    let (message, diff) = repo.show(&log[0].id).unwrap();
+    assert_eq!(message, "deuxième\n\ncorps");
+    let files: Vec<_> = diff.lines.iter().filter(|l| l.kind == Kind::File).map(|l| diff.full_text(l)).collect();
+    assert_eq!(files, ["f.txt", "g.txt"]);
+    assert_eq!((diff.added, diff.removed), (2, 1));
+}
+
+#[test]
+fn push_vers_un_autre_nom_et_push_force() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, b) = pair(t.path());
+    let (ra, rb) = (Repo::open(&a).unwrap(), Repo::open(&b).unwrap());
+    let c = Canceller::default();
+    // Branche locale « travail » qui suit « origin/main ».
+    sh(&b, &["switch", "-q", "-c", "travail", "--track", "origin/main"]);
+    fs::write(b.join("t.txt"), "t\n").unwrap();
+    commit_all(&rb, "depuis travail");
+    rb.push(&c, &rb.status(false).unwrap()).unwrap();
+    assert_eq!(rb.status(false).unwrap().ahead_behind, Some((0, 0)));
+
+    // a réécrit main : le push simple est refusé, le push forcé passe.
+    ra.fetch(&c).unwrap();
+    ra.pull(&c, &ra.status(false).unwrap()).unwrap();
+    ra.commit_ext(&[], &[], false, "réécrit", "", Operation::None, true).unwrap();
+    let err = ra.push(&c, &ra.status(false).unwrap()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Rejected);
+    ra.push_ext(&c, &ra.status(false).unwrap(), true).unwrap();
+    assert_eq!(ra.status(false).unwrap().ahead_behind, Some((0, 0)));
+}
+
+#[test]
+fn empreinte_du_diff() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(t.path());
+    fs::write(t.path().join("a"), "1\n").unwrap();
+    commit_all(&repo, "base");
+    fs::write(t.path().join("a"), "2\n").unwrap();
+    let e = repo.status(false).unwrap().entries.remove(0);
+    let before = repo.fingerprint(&e);
+    assert_eq!(before, repo.fingerprint(&e));
+    fs::write(t.path().join("a"), "333\n").unwrap();
+    assert_ne!(before, repo.fingerprint(&e));
+}

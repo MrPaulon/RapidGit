@@ -1,0 +1,961 @@
+//! Interface. Règle : rien ici ne bloque, tout passe par `Worker`.
+
+mod dialogs;
+mod diff_view;
+mod history;
+mod main_view;
+mod repos;
+mod sidebar;
+mod theme;
+mod top_bar;
+mod widgets;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Frame, Key, Margin, Panel, Ui};
+
+use crate::config::{self, Draft, Settings};
+use crate::diff::{Diff, Kind};
+use crate::git::{
+    Branch, Canceller, Change, Commit, Entry, ErrorKind, GitError, Operation, Partial, Repo, RepoPath, Status,
+    missing_from_merge,
+};
+use crate::watch::Watcher;
+use crate::worker::{CommitRequest, Event, Job, JobKind, Worker};
+use dialogs::Dialog;
+use theme::{apply_theme, palette};
+use widgets::repo_name;
+
+const ROW: f32 = 26.0;
+/// Sans surveillance des fichiers : relecture régulière.
+const MIN_POLL: Duration = Duration::from_secs(3);
+/// Avec surveillance : simple filet de sécurité.
+const WATCHED_POLL: Duration = Duration::from_secs(30);
+const AUTO_FETCH: Duration = Duration::from_secs(10 * 60);
+/// Au-delà, un dossier manque sans doute dans le .gitignore.
+const MANY_UNTRACKED: usize = 1000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Changes,
+    History,
+}
+
+/// Lignes écartées d'un fichier, et le diff sur lequel elles portent.
+struct Selection {
+    diff: Diff,
+    excluded: HashSet<usize>,
+}
+
+#[derive(Default)]
+struct Search {
+    open: bool,
+    text: String,
+    focus: bool,
+    matches: Vec<usize>,
+    current: usize,
+    /// Le diff ou le texte a changé : résultats à recalculer.
+    stale: bool,
+    scroll: bool,
+}
+
+impl Search {
+    fn step(&mut self, forward: bool) {
+        let n = self.matches.len();
+        if n > 0 {
+            self.current = if forward { (self.current + 1) % n } else { (self.current + n - 1) % n };
+            self.scroll = true;
+        }
+    }
+}
+
+/// Dépôt ouvert et tout ce que l'écran en montre.
+struct Open {
+    repo: Repo,
+    status: Status,
+    loaded: bool,
+    /// En parallèle de `status.entries`.
+    checked: Vec<bool>,
+    checked_count: usize,
+    /// Indices des entrées qui passent le filtre.
+    visible: Vec<usize>,
+    filter: String,
+    selected: Option<RepoPath>,
+    diff: Option<(RepoPath, Diff)>,
+    scroll_diff_to_top: bool,
+    scroll_to_selected: bool,
+    status_error: Option<String>,
+    status_time: Duration,
+    diff_time: Duration,
+    /// Fichiers dont seules certaines lignes seront committées.
+    partial: HashMap<RepoPath, Selection>,
+    tab: Tab,
+    branches: Vec<Branch>,
+    branch_filter: String,
+    history: Vec<Commit>,
+    history_loaded: bool,
+    commit_selected: Option<String>,
+    /// Commit affiché : identifiant, message, diff.
+    shown: Option<(String, String, Diff)>,
+    scroll_commit_to_selected: bool,
+    amend: bool,
+    /// Brouillon mis de côté pendant la modification du dernier commit.
+    amend_backup: Option<Draft>,
+    watcher: Option<Watcher>,
+    fs_changed: bool,
+}
+
+impl Open {
+    fn new(repo: Repo, watcher: Option<Watcher>) -> Self {
+        Open {
+            repo,
+            status: Status::default(),
+            loaded: false,
+            checked: Vec::new(),
+            checked_count: 0,
+            visible: Vec::new(),
+            filter: String::new(),
+            selected: None,
+            diff: None,
+            scroll_diff_to_top: false,
+            scroll_to_selected: false,
+            status_error: None,
+            status_time: Duration::ZERO,
+            diff_time: Duration::ZERO,
+            partial: HashMap::new(),
+            tab: Tab::Changes,
+            branches: Vec::new(),
+            branch_filter: String::new(),
+            history: Vec::new(),
+            history_loaded: false,
+            commit_selected: None,
+            shown: None,
+            scroll_commit_to_selected: false,
+            amend: false,
+            amend_backup: None,
+            watcher,
+            fs_changed: false,
+        }
+    }
+
+    fn set_status(&mut self, status: Status) {
+        self.loaded = true;
+        if status == self.status {
+            return;
+        }
+        // Les choix de l'utilisateur survivent au rafraîchissement.
+        let before: HashMap<&RepoPath, bool> =
+            self.status.entries.iter().map(|e| &e.path).zip(self.checked.iter().copied()).collect();
+        self.checked =
+            status.entries.iter().map(|e| before.get(&e.path).copied().unwrap_or(!e.nested_repo())).collect();
+        if status.operation == Operation::Merge && self.status.operation != Operation::Merge {
+            // Une fusion commence : on ne coche que ce qui en fait partie.
+            let part_of_merge = |e: &Entry| e.staged || e.change == Change::Conflicted;
+            self.checked = status.entries.iter().map(part_of_merge).collect();
+            self.partial.clear();
+            if let Some(e) = status.entries.iter().find(|e| e.change == Change::Conflicted) {
+                self.selected = Some(e.path.clone());
+                self.scroll_to_selected = true;
+                self.scroll_diff_to_top = true;
+            }
+        }
+        // Un fichier qui n'est plus modifié, ou plus de la même façon, se
+        // committe en entier.
+        self.partial.retain(|path, _| {
+            status.entries.iter().any(|e| &e.path == path && e.supports_lines())
+        });
+        self.status = status;
+        self.recount();
+        self.refilter();
+        if self.selected.is_none() || self.selected_entry().is_none() {
+            self.selected = self.visible.first().map(|&i| self.status.entries[i].path.clone());
+            self.scroll_diff_to_top = true;
+        }
+        if self.selected.is_none() {
+            self.diff = None;
+        }
+    }
+
+    fn recount(&mut self) {
+        self.checked_count = self.checked.iter().filter(|c| **c).count();
+    }
+
+    fn refilter(&mut self) {
+        let needle = self.filter.trim().to_lowercase();
+        self.visible = (0..self.status.entries.len())
+            .filter(|&i| needle.is_empty() || self.status.entries[i].name.to_lowercase().contains(&needle))
+            .collect();
+    }
+
+    /// `entries` est trié par chemin.
+    fn selected_index(&self) -> Option<usize> {
+        let path = self.selected.as_ref()?;
+        self.status.entries.binary_search_by(|e| e.path.cmp(path)).ok()
+    }
+
+    fn selected_entry(&self) -> Option<&Entry> {
+        self.selected_index().map(|i| &self.status.entries[i])
+    }
+
+    fn is_partial(&self, path: &RepoPath) -> bool {
+        self.partial.get(path).is_some_and(|s| !s.excluded.is_empty())
+    }
+
+    fn set_checked(&mut self, i: usize, on: bool) {
+        self.checked[i] = on;
+        self.partial.remove(&self.status.entries[i].path);
+    }
+
+    /// Inclut ou exclut des lignes du fichier affiché. Si toutes sont déjà
+    /// incluses, on les exclut ; sinon on les inclut toutes.
+    fn toggle_lines(&mut self, lines: &[usize]) {
+        let Some(i) = self.selected_index() else { return };
+        let path = self.status.entries[i].path.clone();
+        let Some((shown, diff)) = &self.diff else { return };
+        if *shown != path {
+            return;
+        }
+        let changes: Vec<usize> = diff
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| matches!(l.kind, Kind::Added | Kind::Removed))
+            .map(|(i, _)| i)
+            .collect();
+        let checked = self.checked[i];
+        let sel = self.partial.entry(path.clone()).or_insert_with(|| Selection {
+            diff: diff.clone(),
+            excluded: if checked { HashSet::new() } else { changes.iter().copied().collect() },
+        });
+        if !sel.diff.same_content(diff) {
+            sel.diff = diff.clone();
+            sel.excluded = if checked { HashSet::new() } else { changes.iter().copied().collect() };
+        }
+        let all_included = lines.iter().all(|l| !sel.excluded.contains(l));
+        for &l in lines {
+            if all_included {
+                sel.excluded.insert(l);
+            } else {
+                sel.excluded.remove(&l);
+            }
+        }
+        let (none, all) = (sel.excluded.is_empty(), sel.excluded.len() >= changes.len());
+        if none || all {
+            self.partial.remove(&path);
+        }
+        self.checked[i] = !all;
+        self.recount();
+    }
+
+    fn current_diff(&self) -> Option<&Diff> {
+        match self.tab {
+            Tab::Changes => self.diff.as_ref().filter(|(p, _)| Some(p) == self.selected.as_ref()).map(|(_, d)| d),
+            Tab::History => self.shown.as_ref().map(|(_, _, d)| d),
+        }
+    }
+}
+
+struct Running {
+    kind: JobKind,
+    cancel: Canceller,
+    since: Instant,
+}
+
+/// Ce que l'utilisateur a demandé pendant le dessin, appliqué ensuite.
+enum Action {
+    Open(PathBuf),
+    Pick,
+    Forget(PathBuf),
+    Fetch,
+    FetchAll,
+    Pull,
+    Push { force: bool },
+    Commit,
+    Cancel,
+    Select(RepoPath),
+    SelectCommit(String),
+    Tab(Tab),
+    /// Demande confirmation avant d'annuler les changements.
+    AskDiscard(Vec<Entry>),
+    Discard(Vec<Entry>),
+    Switch { name: String, remote: bool },
+    CreateBranch(String),
+    DeleteBranch { name: String, force: bool },
+    LoadBranches,
+    Stash,
+    StashPop,
+    Ignore(String),
+    ShowRepos(bool),
+    RefreshOverview,
+    Amend(bool),
+    Dialog(Dialog),
+    ToggleLines(Vec<usize>),
+    SaveSettings,
+}
+
+pub struct RapidGit {
+    ctx: egui::Context,
+    worker: Worker,
+    session: u64,
+    opening: bool,
+    picking: bool,
+    open: Option<Open>,
+    recents: Vec<PathBuf>,
+    drafts: HashMap<PathBuf, Draft>,
+    /// Brouillons modifiés depuis le dernier enregistrement.
+    drafts_changed: Option<Instant>,
+    running: Option<Running>,
+    /// La dernière erreur et l'opération qui l'a causée.
+    error: Option<(GitError, Option<JobKind>)>,
+    notice: Option<String>,
+    status_pending: bool,
+    last_status: Instant,
+    last_fetch: Instant,
+    had_focus: bool,
+    title: String,
+    settings: Settings,
+    dark: bool,
+    show_repos: bool,
+    overview: HashMap<PathBuf, Result<Status, GitError>>,
+    dialog: Option<Dialog>,
+    /// Branche dont la suppression a échoué faute de fusion.
+    pending_delete: Option<String>,
+    search: Search,
+}
+
+impl RapidGit {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
+        apply_theme(&cc.egui_ctx);
+        let recents = config::load_recents();
+        let mut app = RapidGit {
+            ctx: cc.egui_ctx.clone(),
+            worker: Worker::new(cc.egui_ctx.clone()),
+            session: 0,
+            opening: false,
+            picking: false,
+            open: None,
+            recents,
+            drafts: config::load_drafts(),
+            drafts_changed: None,
+            running: None,
+            error: None,
+            notice: None,
+            status_pending: false,
+            last_status: Instant::now(),
+            last_fetch: Instant::now(),
+            had_focus: true,
+            title: String::new(),
+            settings: config::load_settings(),
+            dark: cc.egui_ctx.global_style().visuals.dark_mode,
+            show_repos: false,
+            overview: HashMap::new(),
+            dialog: None,
+            pending_delete: None,
+            search: Search::default(),
+        };
+        // Sans argument, on rouvre le dernier dépôt s'il existe encore.
+        if let Some(path) = initial.or_else(|| app.recents.first().filter(|p| p.is_dir()).cloned()) {
+            app.open_repo(path);
+        } else {
+            app.worker.overview(&app.recents);
+        }
+        app
+    }
+
+    fn open_repo(&mut self, path: PathBuf) {
+        if let Some(r) = &self.running {
+            if r.kind != JobKind::AutoFetch {
+                self.set_error("Attends la fin de l'opération en cours avant de changer de dépôt.".into(), None);
+                return;
+            }
+            // Un fetch automatique ne retient personne.
+            r.cancel.cancel();
+            self.running = None;
+        }
+        self.session += 1;
+        self.opening = true;
+        self.error = None;
+        self.notice = None;
+        self.worker.open(self.session, path);
+    }
+
+    fn set_error(&mut self, e: GitError, kind: Option<JobKind>) {
+        self.error = Some((e, kind));
+    }
+
+    fn refresh(&mut self, write_index: bool) {
+        if let Some(open) = &self.open {
+            self.status_pending = true;
+            self.worker.status(self.session, &open.repo, write_index);
+        }
+    }
+
+    fn highlight(&self) -> Option<bool> {
+        self.settings.syntax_highlighting.then_some(self.dark)
+    }
+
+    fn request_diff(&self, force: bool) {
+        if let Some(open) = &self.open
+            && let Some(entry) = open.selected_entry()
+        {
+            self.worker.diff(self.session, &open.repo, entry, open.status.unborn, force, self.highlight());
+        }
+    }
+
+    fn request_show(&self) {
+        if let Some(open) = &self.open
+            && let Some(id) = &open.commit_selected
+        {
+            self.worker.show(self.session, &open.repo, id, self.highlight());
+        }
+    }
+
+    fn load_history(&mut self) {
+        if let Some(open) = &mut self.open {
+            open.history_loaded = true;
+            self.worker.log(self.session, &open.repo);
+        }
+    }
+
+    fn start(&mut self, job: Job) {
+        if self.running.is_some() {
+            return;
+        }
+        let kind = job.kind();
+        let repo = self.open.as_ref().map(|o| &o.repo);
+        if repo.is_none() && kind != JobKind::FetchAll {
+            return;
+        }
+        let cancel = Canceller::default();
+        if kind != JobKind::AutoFetch {
+            self.error = None;
+            self.notice = None;
+        }
+        if matches!(kind, JobKind::Fetch | JobKind::AutoFetch | JobKind::Pull | JobKind::FetchAll) {
+            self.last_fetch = Instant::now();
+        }
+        self.running = Some(Running { kind, cancel: cancel.clone(), since: Instant::now() });
+        self.worker.job(self.session, repo, job, cancel);
+    }
+
+    fn handle_events(&mut self) {
+        while let Ok(event) = self.worker.events.try_recv() {
+            match event {
+                Event::FolderPicked(path) => {
+                    self.picking = false;
+                    if let Some(path) = path {
+                        self.open_repo(path);
+                    }
+                }
+                Event::Opened { session, result } if session == self.session => {
+                    self.opening = false;
+                    match result {
+                        Ok(repo) => {
+                            config::remember(&mut self.recents, &repo.root);
+                            let watcher = Watcher::new(&repo.root, self.ctx.clone());
+                            self.open = Some(Open::new(repo, watcher));
+                            self.show_repos = false;
+                            self.search = Search::default();
+                            self.refresh(true);
+                        }
+                        Err(e) => {
+                            self.set_error(e, None);
+                            // L'ancien dépôt reste affiché : on relance sa lecture
+                            // sous la nouvelle session.
+                            self.refresh(false);
+                        }
+                    }
+                }
+                Event::Status { session, result, took } if session == self.session => {
+                    self.status_pending = false;
+                    self.last_status = Instant::now();
+                    if let Some(open) = &mut self.open {
+                        open.status_time = took;
+                        match result {
+                            Ok(status) => {
+                                open.status_error = None;
+                                open.set_status(status);
+                            }
+                            Err(e) => open.status_error = Some(e.message),
+                        }
+                    }
+                    // Le contenu peut changer sans que le statut change ; le
+                    // fil du diff ne refait le calcul que si le fichier a bougé.
+                    self.request_diff(false);
+                }
+                Event::Diff { session, entry, result, took } if session == self.session => {
+                    if let Some(open) = &mut self.open
+                        && open.selected.as_ref() == Some(&entry.path)
+                    {
+                        open.diff_time = took;
+                        let diff = result.unwrap_or_else(|e| Diff::message(e.message));
+                        if let Some(sel) = open.partial.get(&entry.path)
+                            && !sel.diff.same_content(&diff)
+                        {
+                            open.partial.remove(&entry.path);
+                            self.notice = Some(format!("{} a changé : il sera committé en entier.", entry.name));
+                        }
+                        let same = open.diff.as_ref().is_some_and(|(p, d)| *p == entry.path && d.same_content(&diff));
+                        open.diff = Some((entry.path, diff));
+                        if !same && open.tab == Tab::Changes {
+                            self.search.stale = true;
+                        }
+                    }
+                }
+                Event::Show { session, id, result } if session == self.session => {
+                    if let Some(open) = &mut self.open
+                        && open.commit_selected.as_deref() == Some(id.as_str())
+                    {
+                        let (message, diff) = result.unwrap_or_else(|e| (String::new(), Diff::message(e.message)));
+                        let same = open.shown.as_ref().is_some_and(|(i, _, d)| *i == id && d.same_content(&diff));
+                        open.shown = Some((id, message, diff));
+                        if !same && open.tab == Tab::History {
+                            self.search.stale = true;
+                        }
+                    }
+                }
+                Event::Branches { session, result } if session == self.session => {
+                    if let (Some(open), Ok(branches)) = (&mut self.open, result) {
+                        open.branches = branches;
+                    }
+                }
+                Event::Log { session, result } if session == self.session => {
+                    if let Some(open) = &mut self.open {
+                        match result {
+                            Ok(log) => {
+                                open.history = log;
+                                if open.commit_selected.is_none()
+                                    && let Some(first) = open.history.first()
+                                {
+                                    open.commit_selected = Some(first.id.clone());
+                                    self.request_show();
+                                }
+                            }
+                            Err(e) => self.error = Some((e, None)),
+                        }
+                    }
+                }
+                Event::LastMessage { session, result } if session == self.session => {
+                    if let (Some(open), Ok(message)) = (&self.open, result)
+                        && open.amend
+                    {
+                        let (summary, body) = message.split_once('\n').unwrap_or((&message, ""));
+                        let draft = self.drafts.entry(open.repo.root.clone()).or_default();
+                        draft.summary = summary.trim().to_owned();
+                        draft.body = body.trim().to_owned();
+                    }
+                }
+                Event::Overview { path, result } => {
+                    self.overview.insert(path, result);
+                }
+                Event::JobDone { session, kind, result } if session == self.session => {
+                    self.job_done(kind, result);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn job_done(&mut self, kind: JobKind, result: Result<(), GitError>) {
+        self.running = None;
+        match result {
+            Ok(()) => {
+                self.notice = kind.done().map(str::to_owned);
+                if kind == JobKind::DeleteBranch {
+                    self.pending_delete = None;
+                }
+                if let Some(open) = &mut self.open
+                    && kind == JobKind::Commit
+                {
+                    if let Some(backup) = open.amend_backup.take() {
+                        // Le brouillon d'avant la modification revient.
+                        self.drafts.insert(open.repo.root.clone(), backup);
+                    } else {
+                        self.drafts.remove(&open.repo.root);
+                    }
+                    open.amend = false;
+                    open.partial.clear();
+                    self.drafts_changed = Some(Instant::now());
+                }
+                if kind == JobKind::FetchAll {
+                    self.worker.overview(&self.recents);
+                }
+            }
+            // Un fetch automatique raté (hors ligne…) ne mérite pas d'alerte.
+            Err(_) if kind == JobKind::AutoFetch => {}
+            Err(e) => {
+                if e.kind != ErrorKind::NotMerged {
+                    self.pending_delete = None;
+                }
+                self.set_error(e, Some(kind));
+            }
+        }
+        if let Some(open) = &self.open {
+            if open.history_loaded && !matches!(kind, JobKind::Ignore | JobKind::Discard | JobKind::Stash) {
+                self.worker.log(self.session, &open.repo);
+            }
+            if matches!(kind, JobKind::Switch | JobKind::CreateBranch | JobKind::DeleteBranch | JobKind::Fetch | JobKind::Pull) {
+                self.worker.branches(self.session, &open.repo);
+            }
+        }
+        self.refresh(true);
+    }
+
+    /// Relit le statut quand les fichiers changent, au retour dans la fenêtre,
+    /// et de temps en temps par sécurité. En arrière-plan, l'application ne
+    /// fait rien.
+    fn poll(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(i.focused));
+        let gained = focused && !self.had_focus;
+        self.had_focus = focused;
+        let Some(open) = &mut self.open else { return };
+        if open.watcher.as_ref().is_some_and(Watcher::take) {
+            open.fs_changed = true;
+        }
+        if !focused || self.status_pending || self.running.is_some() || self.opening {
+            return;
+        }
+        let watched = open.watcher.is_some();
+        let has_upstream = open.status.upstream.is_some();
+        let interval = if watched { WATCHED_POLL } else { MIN_POLL.max(open.status_time * 10) };
+        // Sur un dépôt lent, git n'occupe jamais plus d'un quart du temps.
+        let min_gap = Duration::from_millis(300).max(open.status_time * 3);
+        let elapsed = self.last_status.elapsed();
+        if gained || elapsed >= interval || (open.fs_changed && elapsed >= min_gap) {
+            open.fs_changed = false;
+            self.refresh(false);
+        } else if open.fs_changed {
+            ctx.request_repaint_after(min_gap - elapsed);
+        } else {
+            ctx.request_repaint_after(interval - elapsed);
+        }
+        if self.settings.auto_fetch && has_upstream && self.running.is_none() {
+            let since = self.last_fetch.elapsed();
+            if since >= AUTO_FETCH {
+                self.start(Job::AutoFetch);
+            } else {
+                ctx.request_repaint_after(AUTO_FETCH - since);
+            }
+        }
+    }
+
+    fn can_commit(&self) -> bool {
+        let Some(open) = &self.open else { return false };
+        let has_message = self.drafts.get(&open.repo.root).is_some_and(|d| !d.summary.trim().is_empty());
+        self.running.is_none()
+            && match open.status.operation {
+                Operation::None if open.amend => has_message,
+                Operation::None => open.checked_count > 0 && has_message,
+                // Une fusion peut n'avoir rien changé de notre côté, et git
+                // fournit un message par défaut.
+                Operation::Merge => true,
+                Operation::Other => false,
+            }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let (commit, refresh, find, escape) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::COMMAND, Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, Key::F5),
+                i.consume_key(egui::Modifiers::COMMAND, Key::F),
+                self.search.open && i.consume_key(egui::Modifiers::NONE, Key::Escape),
+            )
+        });
+        if commit && self.can_commit() {
+            actions.push(Action::Commit);
+        }
+        if refresh {
+            self.refresh(true);
+            self.request_diff(true);
+        }
+        if find && self.open.is_some() {
+            self.search.open = true;
+            self.search.focus = true;
+        }
+        if escape {
+            self.search.open = false;
+        }
+        if self.dialog.is_none()
+            && !ctx.egui_wants_keyboard_input()
+            && let Some(open) = &mut self.open
+        {
+            let (up, down) = ctx.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
+            if up != down {
+                match open.tab {
+                    Tab::Changes if !open.visible.is_empty() => {
+                        let pos = open.selected_index().and_then(|i| open.visible.binary_search(&i).ok());
+                        let next = step(pos, down, open.visible.len());
+                        open.scroll_to_selected = true;
+                        actions.push(Action::Select(open.status.entries[open.visible[next]].path.clone()));
+                    }
+                    Tab::History if !open.history.is_empty() => {
+                        let pos = open.history.iter().position(|c| Some(&c.id) == open.commit_selected.as_ref());
+                        let next = step(pos, down, open.history.len());
+                        open.scroll_commit_to_selected = true;
+                        actions.push(Action::SelectCommit(open.history[next].id.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
+            let dir = if path.is_dir() { Some(path) } else { path.parent().map(Path::to_path_buf) };
+            actions.extend(dir.map(Action::Open));
+        }
+    }
+
+    fn apply(&mut self, action: Action) {
+        match action {
+            Action::Open(path) => self.open_repo(path),
+            Action::Pick if !self.picking => {
+                self.picking = true;
+                self.worker.pick_folder();
+            }
+            Action::Pick => {}
+            Action::Forget(path) => {
+                self.recents.retain(|p| *p != path);
+                self.overview.remove(&path);
+                config::save(&self.recents);
+            }
+            Action::Fetch => self.start(Job::Fetch),
+            Action::FetchAll => self.start(Job::FetchAll(self.recents.clone())),
+            Action::Pull | Action::Push { .. } => {
+                let Some(open) = &self.open else { return };
+                let status = Status { entries: Vec::new(), ..open.status.clone() };
+                self.start(match action {
+                    Action::Push { force } => Job::Push { status, force },
+                    _ => Job::Pull(status),
+                });
+            }
+            Action::Cancel => {
+                if let Some(r) = &self.running {
+                    r.cancel.cancel();
+                }
+            }
+            Action::Commit => self.commit(),
+            Action::Select(path) => {
+                if let Some(open) = &mut self.open
+                    && open.selected.as_ref() != Some(&path)
+                {
+                    open.selected = Some(path);
+                    open.scroll_diff_to_top = true;
+                    self.search.stale = true;
+                }
+                self.request_diff(true);
+            }
+            Action::SelectCommit(id) => {
+                if let Some(open) = &mut self.open
+                    && open.commit_selected.as_ref() != Some(&id)
+                {
+                    open.commit_selected = Some(id);
+                    open.scroll_diff_to_top = true;
+                    self.search.stale = true;
+                    self.request_show();
+                }
+            }
+            Action::Tab(tab) => {
+                let Some(open) = &mut self.open else { return };
+                open.tab = tab;
+                self.search.stale = true;
+                if tab == Tab::History && !open.history_loaded {
+                    self.load_history();
+                }
+            }
+            Action::AskDiscard(entries) => {
+                if !entries.is_empty() {
+                    self.dialog = Some(Dialog::Discard(entries));
+                }
+            }
+            Action::Discard(entries) => {
+                let unborn = self.open.as_ref().is_some_and(|o| o.status.unborn);
+                self.start(Job::Discard { entries, unborn });
+            }
+            Action::Switch { name, remote } => self.start(Job::Switch { name, remote }),
+            Action::CreateBranch(name) => self.start(Job::CreateBranch(name)),
+            Action::DeleteBranch { name, force } => {
+                self.pending_delete = Some(name.clone());
+                self.start(Job::DeleteBranch { name, force });
+            }
+            Action::LoadBranches => {
+                if let Some(open) = &self.open {
+                    self.worker.branches(self.session, &open.repo);
+                }
+            }
+            Action::Stash => self.start(Job::Stash),
+            Action::StashPop => self.start(Job::StashPop),
+            Action::Ignore(pattern) => self.start(Job::Ignore(pattern)),
+            Action::ShowRepos(on) => {
+                self.show_repos = on;
+                if on {
+                    self.worker.overview(&self.recents);
+                }
+            }
+            Action::RefreshOverview => self.worker.overview(&self.recents),
+            Action::Amend(on) => {
+                let Some(open) = &mut self.open else { return };
+                if open.amend == on {
+                    return;
+                }
+                open.amend = on;
+                let root = open.repo.root.clone();
+                if on {
+                    open.amend_backup = Some(self.drafts.get(&root).cloned().unwrap_or_default());
+                    self.worker.last_message(self.session, &open.repo);
+                } else {
+                    let backup = open.amend_backup.take().unwrap_or_default();
+                    self.drafts.insert(root, backup);
+                }
+            }
+            Action::Dialog(d) => self.dialog = Some(d),
+            Action::ToggleLines(lines) => {
+                if let Some(open) = &mut self.open {
+                    open.toggle_lines(&lines);
+                }
+            }
+            Action::SaveSettings => {
+                config::save_settings(&self.settings);
+                self.request_diff(true);
+                self.request_show();
+            }
+        }
+    }
+
+    fn commit(&mut self) {
+        let Some(open) = &self.open else { return };
+        let mut entries = Vec::new();
+        let mut partial = Vec::new();
+        for (e, _) in open.status.entries.iter().zip(&open.checked).filter(|(_, c)| **c) {
+            match open.partial.get(&e.path).filter(|s| !s.excluded.is_empty()) {
+                Some(sel) => match sel.diff.partial_patch(&sel.excluded) {
+                    Some(patch) => partial.push(Partial { entry: e.clone(), patch }),
+                    None => {
+                        self.set_error(format!("Impossible de ne committer qu'une partie de {}.", e.name).into(), None);
+                        return;
+                    }
+                },
+                None => entries.push(e.clone()),
+            }
+        }
+        if open.status.operation == Operation::Merge {
+            let unselected = open.status.entries.iter().zip(&open.checked).filter(|(_, c)| !**c).map(|(e, _)| e);
+            if let Some(e) = missing_from_merge(unselected) {
+                self.set_error(format!("{} fait partie de la fusion : coche-le pour committer.", e.name).into(), None);
+                return;
+            }
+        }
+        let draft = self.drafts.get(&open.repo.root).cloned().unwrap_or_default();
+        let request = CommitRequest {
+            all: partial.is_empty() && entries.len() == open.status.entries.len(),
+            entries,
+            partial,
+            summary: draft.summary,
+            body: draft.body,
+            operation: open.status.operation,
+            amend: open.amend,
+        };
+        self.start(Job::Commit(request));
+    }
+
+    fn save_drafts_if_needed(&mut self) {
+        if let Some(t) = self.drafts_changed
+            && t.elapsed() >= Duration::from_secs(1)
+        {
+            self.drafts_changed = None;
+            // Pendant une modification, le message du dernier commit n'est pas un brouillon.
+            let mut drafts = self.drafts.clone();
+            if let Some(open) = &self.open
+                && open.amend
+            {
+                match &open.amend_backup {
+                    Some(b) => drafts.insert(open.repo.root.clone(), b.clone()),
+                    None => drafts.remove(&open.repo.root),
+                };
+            }
+            config::save_drafts(&drafts);
+        } else if let Some(t) = self.drafts_changed {
+            self.ctx.request_repaint_after(Duration::from_secs(1).saturating_sub(t.elapsed()));
+        }
+    }
+
+    fn footer(&self, ui: &mut Ui) {
+        let p = palette(ui);
+        ui.horizontal(|ui| {
+            if let Some(n) = &self.notice {
+                ui.label(egui::RichText::new(n).small().color(p.green));
+            }
+            if let Some(open) = &self.open {
+                ui.label(egui::RichText::new(open.repo.root.display().to_string()).small().color(p.dim));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let text = format!("statut {}   diff {}", widgets::ms(open.status_time), widgets::ms(open.diff_time));
+                    ui.label(egui::RichText::new(text).small().color(p.dim)).on_hover_text("Temps réel des derniers appels");
+                    if open.watcher.is_none() {
+                        ui.label(egui::RichText::new("relecture périodique").small().color(p.dim))
+                            .on_hover_text("La surveillance des fichiers n'est pas disponible : le statut est relu toutes les quelques secondes.");
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Position suivante ou précédente dans une liste de `len` éléments.
+fn step(pos: Option<usize>, down: bool, len: usize) -> usize {
+    match pos {
+        None => 0,
+        Some(p) if down => (p + 1).min(len - 1),
+        Some(p) => p.saturating_sub(1),
+    }
+}
+
+impl eframe::App for RapidGit {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let dark = ui.visuals().dark_mode;
+        if dark != self.dark {
+            // Les couleurs de syntaxe dépendent du thème.
+            self.dark = dark;
+            self.request_diff(true);
+            self.request_show();
+        }
+        self.handle_events();
+        self.poll(&ctx);
+        let mut actions = Vec::new();
+        self.shortcuts(&ctx, &mut actions);
+
+        let title = match &self.open {
+            Some(o) => format!("{} – RapidGit", repo_name(&o.repo.root)),
+            None => "RapidGit".to_owned(),
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+
+        let p = palette(ui);
+        let bar = |x, y| Frame::new().fill(p.panel).inner_margin(Margin::symmetric(x, y));
+        Panel::top("barre").exact_size(52.0).frame(bar(12, 0)).show(ui, |ui| self.top_bar(ui, &mut actions));
+        self.banners(ui, &mut actions);
+        let repos_view = self.open.is_none() || self.show_repos;
+        if !repos_view {
+            Panel::bottom("pied").frame(bar(14, 4)).show(ui, |ui| self.footer(ui));
+            Panel::left("changements")
+                .default_size(330.0)
+                .size_range(240.0..=600.0)
+                .resizable(true)
+                .frame(Frame::new().fill(p.panel))
+                .show(ui, |ui| self.sidebar(ui, &mut actions));
+        }
+        egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ui, |ui| {
+            if repos_view { self.repos_view(ui, &mut actions) } else { self.main_view(ui, &mut actions) }
+        });
+        self.dialogs(&ctx, &mut actions);
+
+        for action in actions {
+            self.apply(action);
+        }
+        self.save_drafts_if_needed();
+    }
+}

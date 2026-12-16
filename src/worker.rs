@@ -1,44 +1,121 @@
 //! Fils de travail : l'interface n'attend jamais git ni le disque.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use crate::diff::Diff;
-use crate::git::{Canceller, Entry, Operation, Repo, Result, Status};
+use crate::git::{Branch, Canceller, Commit, Entry, Fingerprint, GitError, Operation, Partial, Repo, RepoPath, Result, Status};
+use crate::highlight;
 
 pub struct CommitRequest {
+    /// Fichiers pris en entier.
     pub entries: Vec<Entry>,
+    /// Fichiers dont seules certaines lignes sont gardées.
+    pub partial: Vec<Partial>,
     pub all: bool,
     pub summary: String,
     pub body: String,
     pub operation: Operation,
+    pub amend: bool,
 }
 
 pub enum Job {
     Fetch,
+    /// Fetch discret, sans message en cas d'échec.
+    AutoFetch,
+    FetchAll(Vec<PathBuf>),
     Pull(Status),
-    Push(Status),
+    Push { status: Status, force: bool },
     Commit(CommitRequest),
+    Discard { entries: Vec<Entry>, unborn: bool },
+    Switch { name: String, remote: bool },
+    CreateBranch(String),
+    DeleteBranch { name: String, force: bool },
+    Stash,
+    StashPop,
+    Ignore(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobKind {
     Fetch,
+    AutoFetch,
+    FetchAll,
     Pull,
     Push,
     Commit,
+    Discard,
+    Switch,
+    CreateBranch,
+    DeleteBranch,
+    Stash,
+    StashPop,
+    Ignore,
+}
+
+impl JobKind {
+    /// Les opérations réseau s'affichent avec un compteur et peuvent s'annuler.
+    pub fn network(self) -> bool {
+        matches!(self, JobKind::Fetch | JobKind::FetchAll | JobKind::Pull | JobKind::Push)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            JobKind::Fetch | JobKind::AutoFetch => "Fetch",
+            JobKind::FetchAll => "Fetch de tous les dépôts",
+            JobKind::Pull => "Pull",
+            JobKind::Push => "Push",
+            JobKind::Commit => "Commit",
+            JobKind::Discard => "Annulation des changements",
+            JobKind::Switch => "Changement de branche",
+            JobKind::CreateBranch => "Création de branche",
+            JobKind::DeleteBranch => "Suppression de branche",
+            JobKind::Stash => "Mise de côté",
+            JobKind::StashPop => "Réapplication",
+            JobKind::Ignore => "Ajout au .gitignore",
+        }
+    }
+
+    pub fn done(self) -> Option<&'static str> {
+        Some(match self {
+            JobKind::Fetch => "Fetch terminé",
+            JobKind::AutoFetch => return None,
+            JobKind::FetchAll => "Tous les dépôts sont à jour",
+            JobKind::Pull => "Pull terminé",
+            JobKind::Push => "Push terminé",
+            JobKind::Commit => "Commit créé",
+            JobKind::Discard => "Changements annulés",
+            JobKind::Switch => "Branche changée",
+            JobKind::CreateBranch => "Branche créée",
+            JobKind::DeleteBranch => "Branche supprimée",
+            JobKind::Stash => "Changements mis de côté",
+            JobKind::StashPop => "Changements réappliqués",
+            JobKind::Ignore => "Ajouté au .gitignore",
+        })
+    }
 }
 
 impl Job {
     pub fn kind(&self) -> JobKind {
         match self {
             Job::Fetch => JobKind::Fetch,
+            Job::AutoFetch => JobKind::AutoFetch,
+            Job::FetchAll(_) => JobKind::FetchAll,
             Job::Pull(_) => JobKind::Pull,
-            Job::Push(_) => JobKind::Push,
+            Job::Push { .. } => JobKind::Push,
             Job::Commit(_) => JobKind::Commit,
+            Job::Discard { .. } => JobKind::Discard,
+            Job::Switch { .. } => JobKind::Switch,
+            Job::CreateBranch(_) => JobKind::CreateBranch,
+            Job::DeleteBranch { .. } => JobKind::DeleteBranch,
+            Job::Stash => JobKind::Stash,
+            Job::StashPop => JobKind::StashPop,
+            Job::Ignore(_) => JobKind::Ignore,
         }
     }
 }
@@ -51,6 +128,12 @@ pub enum Event {
     Diff { session: u64, entry: Entry, result: Result<Diff>, took: Duration },
     JobDone { session: u64, kind: JobKind, result: Result<()> },
     FolderPicked(Option<PathBuf>),
+    Branches { session: u64, result: Result<Vec<Branch>> },
+    Log { session: u64, result: Result<Vec<Commit>> },
+    Show { session: u64, id: String, result: Result<(String, Diff)> },
+    LastMessage { session: u64, result: Result<String> },
+    /// Résumé d'un dépôt récent, pour la vue d'ensemble.
+    Overview { path: PathBuf, result: Result<Status> },
 }
 
 struct DiffRequest {
@@ -58,6 +141,18 @@ struct DiffRequest {
     repo: Repo,
     entry: Entry,
     unborn: bool,
+    /// Recalculer même si rien n'a changé sur le disque.
+    force: bool,
+    /// `Some(sombre)` pour colorer la syntaxe.
+    highlight: Option<bool>,
+    generation: u64,
+}
+
+struct ShowRequest {
+    session: u64,
+    repo: Repo,
+    id: String,
+    highlight: Option<bool>,
 }
 
 struct StatusRequest {
@@ -84,6 +179,8 @@ pub struct Worker {
     pub events: Receiver<Event>,
     status_tx: Sender<StatusRequest>,
     diff_tx: Sender<DiffRequest>,
+    show_tx: Sender<ShowRequest>,
+    diff_generation: Arc<AtomicU64>,
 }
 
 /// Attend une demande puis ne garde que la plus récente.
@@ -107,41 +204,137 @@ impl Worker {
             }
         });
 
+        let diff_generation = Arc::new(AtomicU64::new(0));
         let (diff_tx, diff_rx) = channel::<DiffRequest>();
         let o = out.clone();
+        let generation = diff_generation.clone();
         std::thread::spawn(move || {
+            // Le dernier diff calculé : inutile de le refaire si rien n'a bougé.
+            let mut last: Option<(u64, RepoPath, Fingerprint, Option<bool>)> = None;
             while let Some(r) = latest(&diff_rx) {
+                let print = r.repo.fingerprint(&r.entry);
+                let key = (r.session, r.entry.path.clone(), print, r.highlight);
+                if !r.force && last.as_ref() == Some(&key) {
+                    continue;
+                }
                 let t = Instant::now();
-                let result = r.repo.diff(&r.entry, r.unborn);
-                o.send(Event::Diff { session: r.session, entry: r.entry, result, took: t.elapsed() });
+                let mut result = r.repo.diff(&r.entry, r.unborn);
+                let took = t.elapsed();
+                last = Some(key);
+                let Some(dark) = r.highlight else {
+                    o.send(Event::Diff { session: r.session, entry: r.entry, result, took });
+                    continue;
+                };
+                // D'abord le diff brut, tout de suite ; la couleur suit.
+                if let Ok(diff) = &result {
+                    o.send(Event::Diff { session: r.session, entry: r.entry.clone(), result: Ok(diff.clone()), took });
+                }
+                if generation.load(Ordering::Relaxed) != r.generation {
+                    continue; // Un autre fichier est déjà demandé.
+                }
+                if let Ok(diff) = &mut result {
+                    highlight::highlight(diff, &r.entry.name, dark);
+                    if !diff.has_tokens() {
+                        continue;
+                    }
+                }
+                o.send(Event::Diff { session: r.session, entry: r.entry, result, took });
             }
         });
 
-        Worker { out, events, status_tx, diff_tx }
+        let (show_tx, show_rx) = channel::<ShowRequest>();
+        let o = out.clone();
+        std::thread::spawn(move || {
+            while let Some(r) = latest(&show_rx) {
+                let mut result = r.repo.show(&r.id);
+                if let (Ok((_, diff)), Some(dark)) = (&mut result, r.highlight) {
+                    highlight::highlight(diff, "", dark);
+                }
+                o.send(Event::Show { session: r.session, id: r.id, result });
+            }
+        });
+
+        Worker { out, events, status_tx, diff_tx, show_tx, diff_generation }
+    }
+
+    fn query(&self, f: impl FnOnce() -> Event + Send + 'static) {
+        let out = self.out.clone();
+        std::thread::spawn(move || out.send(f()));
     }
 
     pub fn open(&self, session: u64, path: PathBuf) {
-        let out = self.out.clone();
-        std::thread::spawn(move || out.send(Event::Opened { session, result: Repo::open(&path) }));
+        self.query(move || Event::Opened { session, result: Repo::open(&path) });
     }
 
     pub fn status(&self, session: u64, repo: &Repo, write_index: bool) {
         let _ = self.status_tx.send(StatusRequest { session, repo: repo.clone(), write_index });
     }
 
-    pub fn diff(&self, session: u64, repo: &Repo, entry: &Entry, unborn: bool) {
-        let _ = self.diff_tx.send(DiffRequest { session, repo: repo.clone(), entry: entry.clone(), unborn });
+    pub fn diff(&self, session: u64, repo: &Repo, entry: &Entry, unborn: bool, force: bool, highlight: Option<bool>) {
+        let generation = self.diff_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.diff_tx.send(DiffRequest {
+            session,
+            repo: repo.clone(),
+            entry: entry.clone(),
+            unborn,
+            force,
+            highlight,
+            generation,
+        });
     }
 
-    pub fn job(&self, session: u64, repo: &Repo, job: Job, cancel: Canceller) {
-        let (out, repo) = (self.out.clone(), repo.clone());
+    pub fn show(&self, session: u64, repo: &Repo, id: &str, highlight: Option<bool>) {
+        let _ = self.show_tx.send(ShowRequest { session, repo: repo.clone(), id: id.to_owned(), highlight });
+    }
+
+    pub fn branches(&self, session: u64, repo: &Repo) {
+        let repo = repo.clone();
+        self.query(move || Event::Branches { session, result: repo.branches() });
+    }
+
+    pub fn log(&self, session: u64, repo: &Repo) {
+        let repo = repo.clone();
+        self.query(move || Event::Log { session, result: repo.log(500) });
+    }
+
+    pub fn last_message(&self, session: u64, repo: &Repo) {
+        let repo = repo.clone();
+        self.query(move || Event::LastMessage { session, result: repo.last_message() });
+    }
+
+    pub fn overview(&self, paths: &[PathBuf]) {
+        for path in paths {
+            let path = path.clone();
+            self.query(move || {
+                let result = Repo::open(&path).and_then(|r| r.status(false));
+                Event::Overview { path, result }
+            });
+        }
+    }
+
+    pub fn job(&self, session: u64, repo: Option<&Repo>, job: Job, cancel: Canceller) {
+        let (out, repo) = (self.out.clone(), repo.cloned());
         std::thread::spawn(move || {
             let kind = job.kind();
-            let result = match job {
-                Job::Fetch => repo.fetch(&cancel),
-                Job::Pull(status) => repo.pull(&cancel, &status),
-                Job::Push(status) => repo.push(&cancel, &status),
-                Job::Commit(c) => repo.commit(&c.entries, c.all, &c.summary, &c.body, c.operation),
+            let result = match (job, repo) {
+                (Job::FetchAll(paths), _) => fetch_all(&paths, &cancel),
+                (_, None) => Err("Aucun dépôt ouvert.".into()),
+                (job, Some(repo)) => match job {
+                    Job::Fetch | Job::AutoFetch => repo.fetch(&cancel),
+                    Job::FetchAll(_) => unreachable!(),
+                    Job::Pull(status) => repo.pull(&cancel, &status),
+                    Job::Push { status, force } => repo.push_ext(&cancel, &status, force),
+                    Job::Commit(c) => {
+                        repo.commit_ext(&c.entries, &c.partial, c.all, &c.summary, &c.body, c.operation, c.amend)
+                    }
+                    Job::Discard { entries, unborn } => repo.discard(&entries, unborn),
+                    Job::Switch { name, remote } => repo.switch(&name, remote),
+                    Job::CreateBranch(name) => repo.create_branch(&name),
+                    Job::DeleteBranch { name, force } => repo.delete_branch(&name, force),
+                    Job::Stash => repo.stash(),
+                    Job::StashPop => repo.stash_pop(),
+                    Job::Ignore(pattern) => repo.ignore(&pattern),
+                },
             };
             out.send(Event::JobDone { session, kind, result });
         });
@@ -152,9 +345,29 @@ impl Worker {
         #[cfg(target_os = "macos")]
         self.out.send(Event::FolderPicked(rfd::FileDialog::new().pick_folder()));
         #[cfg(not(target_os = "macos"))]
-        {
-            let out = self.out.clone();
-            std::thread::spawn(move || out.send(Event::FolderPicked(rfd::FileDialog::new().pick_folder())));
+        self.query(|| Event::FolderPicked(rfd::FileDialog::new().pick_folder()));
+    }
+}
+
+/// Fetch de chaque dépôt, l'un après l'autre. Les échecs sont regroupés.
+fn fetch_all(paths: &[PathBuf], cancel: &Canceller) -> Result<()> {
+    let mut failures = Vec::new();
+    for path in paths {
+        if cancel.is_cancelled() {
+            return Err(GitError::new(crate::git::ErrorKind::Cancelled, "Opération annulée."));
         }
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        if let Err(e) = Repo::open(path).and_then(|r| r.fetch(cancel)) {
+            if e.kind == crate::git::ErrorKind::Cancelled {
+                return Err(e);
+            }
+            let first = e.lines().next().unwrap_or_default().to_owned();
+            failures.push(format!("{name} : {first}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Certains dépôts n'ont pas pu être récupérés :\n{}", failures.join("\n")).into())
     }
 }

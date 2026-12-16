@@ -1,16 +1,84 @@
 //! Moteur Git. On pilote le `git` installé plutôt qu'une réimplémentation :
 //! identifiants, SSH, hooks, LFS et signature marchent comme dans le terminal.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use crate::diff::{Diff, human_size};
 
-pub type Result<T> = std::result::Result<T, String>;
+/// Ce qui a échoué, pour que l'interface propose la bonne suite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// Identifiants HTTPS absents ou refusés.
+    Auth,
+    /// Clé SSH refusée ou hôte inconnu.
+    Ssh,
+    /// Le dépôt distant a des commits que l'on n'a pas.
+    Rejected,
+    Offline,
+    /// Des changements locaux seraient écrasés (pull, changement de branche…).
+    WouldOverwrite,
+    /// L'opération a laissé des conflits à corriger.
+    Conflict,
+    /// Branche non fusionnée : `git branch -d` refuse de la supprimer.
+    NotMerged,
+    /// La signature GPG ou SSH du commit a échoué.
+    Signing,
+    Cancelled,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitError {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+impl GitError {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        GitError { kind, message: message.into() }
+    }
+}
+
+impl std::fmt::Display for GitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GitError {}
+
+impl std::ops::Deref for GitError {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+
+impl From<String> for GitError {
+    fn from(message: String) -> Self {
+        GitError::new(ErrorKind::Other, message)
+    }
+}
+
+impl From<&str> for GitError {
+    fn from(message: &str) -> Self {
+        GitError::new(ErrorKind::Other, message)
+    }
+}
+
+impl PartialEq<&str> for GitError {
+    fn eq(&self, other: &&str) -> bool {
+        self.message == *other
+    }
+}
+
+pub type Result<T> = std::result::Result<T, GitError>;
 
 /// Au-delà, on n'affiche pas le diff.
 const MAX_DIFF_BYTES: u64 = 64 * 1024 * 1024;
@@ -24,7 +92,7 @@ impl RepoPath {
         String::from_utf8_lossy(&self.0).into_owned()
     }
 
-    fn to_os(&self) -> OsString {
+    pub fn to_os(&self) -> OsString {
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt;
@@ -65,6 +133,11 @@ impl Entry {
     pub fn nested_repo(&self) -> bool {
         self.path.0.ends_with(b"/")
     }
+
+    /// On peut choisir des lignes : fichier suivi, modifié, en texte.
+    pub fn supports_lines(&self) -> bool {
+        self.change == Change::Modified && !self.untracked && !self.removed_from_index
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,12 +159,55 @@ pub struct Status {
     pub ahead_behind: Option<(u32, u32)>,
     pub entries: Vec<Entry>,
     pub operation: Operation,
+    /// Nombre de changements mis de côté (`git stash`).
+    pub stashes: usize,
+    pub untracked: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Branch {
+    /// Nom court : `main`, `origin/main`.
+    pub name: String,
+    pub remote: bool,
+    pub current: bool,
+    pub upstream: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub id: String,
+    pub short: String,
+    pub author: String,
+    /// Secondes depuis 1970.
+    pub time: i64,
+    pub summary: String,
+    /// Absent de toutes les branches distantes.
+    pub local_only: bool,
+}
+
+/// Un fichier à committer en partie : son diff complet et les lignes gardées.
+#[derive(Clone, Debug)]
+pub struct Partial {
+    pub entry: Entry,
+    pub patch: Vec<u8>,
+}
+
+/// Ce qu'il faut pour savoir si un diff déjà calculé est encore juste.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fingerprint(Vec<Option<(SystemTime, u64)>>);
+
+/// Ce que l'on ajoute au `.gitignore`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IgnoreKind {
+    File,
+    Extension,
+    Folder,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repo {
     pub root: PathBuf,
-    git_dir: PathBuf,
+    pub git_dir: PathBuf,
 }
 
 /// Permet d'interrompre une opération réseau depuis l'interface.
@@ -105,12 +221,21 @@ struct CancelState {
 }
 
 impl Canceller {
+    fn state(&self) -> MutexGuard<'_, CancelState> {
+        // Un fil qui a paniqué ne doit pas empêcher d'annuler.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn cancel(&self) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state();
         state.cancelled = true;
         if let Some(child) = &mut state.child {
             kill_tree(child);
         }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state().cancelled
     }
 }
 
@@ -163,11 +288,11 @@ fn command(dir: &Path) -> Command {
     cmd
 }
 
-fn spawn_error(e: std::io::Error) -> String {
+fn spawn_error(e: std::io::Error) -> GitError {
     if e.kind() == std::io::ErrorKind::NotFound {
         "Git est introuvable. Installe-le depuis https://git-scm.com puis relance l'application.".into()
     } else {
-        format!("Impossible de lancer git : {e}")
+        format!("Impossible de lancer git : {e}").into()
     }
 }
 
@@ -207,24 +332,48 @@ fn run(mut cmd: Command, input: Option<Vec<u8>>) -> Result<Vec<u8>> {
     if message.is_empty() {
         message = format!("git a échoué ({})", out.status);
     }
-    Err(message)
+    Err(message.into())
+}
+
+/// Lit la sortie de `cmd` sans dépasser [`MAX_DIFF_BYTES`] ; `None` si c'est trop.
+fn read_limited(mut cmd: Command) -> Result<Option<Vec<u8>>> {
+    cmd.stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(spawn_error)?;
+    let mut out = Vec::new();
+    let stdout = child.stdout.take().expect("stdout redirigé");
+    let read = stdout.take(MAX_DIFF_BYTES + 1).read_to_end(&mut out);
+    let too_big = out.len() as u64 > MAX_DIFF_BYTES;
+    if too_big {
+        let _ = child.kill();
+    }
+    let exit = child.wait().map_err(|e| e.to_string())?;
+    read.map_err(|e| e.to_string())?;
+    if too_big {
+        return Ok(None);
+    }
+    if !exit.success() {
+        return Err("git a échoué en lisant les différences.".into());
+    }
+    Ok(Some(out))
 }
 
 fn trimmed(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).trim_end_matches(['\n', '\r']).to_owned()
 }
 
+const FROM_STDIN: [&str; 2] = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+
 impl Repo {
     /// Ouvre le dépôt qui contient `path`.
     pub fn open(path: &Path) -> Result<Repo> {
         if !path.is_dir() {
-            return Err(format!("Ce dossier n'existe pas : {}", path.display()));
+            return Err(format!("Ce dossier n'existe pas : {}", path.display()).into());
         }
         let mut cmd = command(path);
         cmd.args(["rev-parse", "--show-toplevel"]);
-        let root = run(cmd, None).map_err(|e| {
+        let root = run(cmd, None).map_err(|e| -> GitError {
             if e.contains("not a git repository") {
-                format!("{} n'est pas un dépôt Git.", path.display())
+                format!("{} n'est pas un dépôt Git.", path.display()).into()
             } else if e.contains("must be run in a work tree") {
                 "C'est un dépôt « bare », sans fichiers de travail.".into()
             } else {
@@ -248,6 +397,10 @@ impl Repo {
         run(self.git(&["config", "--get", key]), None).ok().map(trimmed)
     }
 
+    fn has_head(&self) -> bool {
+        run(self.git(&["rev-parse", "--quiet", "--verify", "HEAD"]), None).is_ok()
+    }
+
     /// `write_index` laisse git mémoriser les dates de fichiers relues, ce qui
     /// accélère les appels suivants. À éviter en arrière-plan : le verrou
     /// pourrait gêner une commande lancée au même moment dans un terminal.
@@ -265,7 +418,26 @@ impl Repo {
         } else {
             Operation::None
         };
+        // Une ligne par stash dans son journal : pas besoin de lancer git.
+        status.stashes = std::fs::read(self.git_dir.join("logs/refs/stash"))
+            .map(|b| b.split(|&c| c == b'\n').filter(|l| !l.is_empty()).count())
+            .unwrap_or(0);
         Ok(status)
+    }
+
+    /// Change dès que le diff de `entry` peut changer : le fichier, l'index ou HEAD.
+    pub fn fingerprint(&self, entry: &Entry) -> Fingerprint {
+        let stamp = |p: PathBuf| std::fs::symlink_metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        let mut v = vec![
+            stamp(self.root.join(entry.path.to_os())),
+            stamp(self.git_dir.join("index")),
+            stamp(self.git_dir.join("logs/HEAD")),
+            stamp(self.git_dir.join("HEAD")),
+        ];
+        if let Some(orig) = &entry.orig {
+            v.push(stamp(self.root.join(orig.to_os())));
+        }
+        Fingerprint(v)
     }
 
     /// Différence entre le dernier commit et le fichier sur le disque.
@@ -288,7 +460,7 @@ impl Repo {
                 }
                 Some(_) => std::fs::read(&disk)
                     .map(|b| Diff::from_new_file(&b))
-                    .map_err(|e| format!("Lecture impossible : {e}")),
+                    .map_err(|e| format!("Lecture impossible : {e}").into()),
             };
         }
         let mut cmd = self.git(&["diff", "HEAD", "--no-color", "--no-ext-diff", "--submodule=short", "-M", "--"]);
@@ -296,41 +468,52 @@ impl Repo {
         if let Some(orig) = &entry.orig {
             cmd.arg(orig.to_os());
         }
-        cmd.arg(entry.path.to_os()).stderr(Stdio::null());
-
-        let mut child = cmd.spawn().map_err(spawn_error)?;
-        let mut out = Vec::new();
-        let stdout = child.stdout.take().expect("stdout redirigé");
-        let read = stdout.take(MAX_DIFF_BYTES + 1).read_to_end(&mut out);
-        let too_big = out.len() as u64 > MAX_DIFF_BYTES;
-        if too_big {
-            let _ = child.kill();
+        cmd.arg(entry.path.to_os());
+        match read_limited(cmd)? {
+            Some(out) => Ok(Diff::parse(&out)),
+            None => Ok(Diff::message("Diff trop gros pour être affiché.")),
         }
-        let exit = child.wait().map_err(|e| e.to_string())?;
-        read.map_err(|e| e.to_string())?;
-        if too_big {
-            return Ok(Diff::message("Diff trop gros pour être affiché."));
-        }
-        if !exit.success() {
-            return Err("git diff a échoué.".into());
-        }
-        Ok(Diff::parse(&out))
     }
 
     /// Crée un commit avec `selected`. `all` indique que la sélection couvre
     /// tous les changements. Pendant une fusion, c'est l'index entier qui est
     /// committé : voir [`missing_from_merge`].
     pub fn commit(&self, selected: &[Entry], all: bool, summary: &str, body: &str, op: Operation) -> Result<()> {
+        self.commit_ext(selected, &[], all, summary, body, op, false)
+    }
+
+    /// Comme [`Repo::commit`], avec en plus des fichiers pris en partie
+    /// (`partial`) et la possibilité de modifier le dernier commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_ext(
+        &self,
+        selected: &[Entry],
+        partial: &[Partial],
+        all: bool,
+        summary: &str,
+        body: &str,
+        op: Operation,
+        amend: bool,
+    ) -> Result<()> {
         if op == Operation::Other {
             return Err("Un rebase ou un cherry-pick est en cours : termine-le dans le terminal.".into());
         }
+        if amend && op == Operation::Merge {
+            return Err("Impossible de modifier le dernier commit pendant une fusion.".into());
+        }
+        if !partial.is_empty() && op == Operation::Merge {
+            return Err("Pendant une fusion, les fichiers se committent en entier.".into());
+        }
         for entry in selected.iter().filter(|e| e.change == Change::Conflicted) {
             if self.has_conflict_markers(entry) {
-                return Err(format!("{} contient encore des marqueurs de conflit (<<<<<<<).", entry.name));
+                return Err(format!("{} contient encore des marqueurs de conflit (<<<<<<<).", entry.name).into());
             }
         }
 
         let mut message: Vec<OsString> = Vec::new();
+        if amend {
+            message.push("--amend".into());
+        }
         if op == Operation::Merge && summary.trim().is_empty() {
             message.push("--no-edit".into());
         } else {
@@ -339,7 +522,10 @@ impl Repo {
                 message.push(format!("--message={}", body.trim()).into());
             }
         }
-        const FROM_STDIN: [&str; 2] = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+
+        if !partial.is_empty() {
+            return self.commit_with_temp_index(selected, partial, &message).map_err(explain_commit_error);
+        }
 
         if all || op == Operation::Merge {
             // Les chemins sont nommés un par un : un fichier créé depuis
@@ -353,7 +539,17 @@ impl Repo {
             }
             let mut cmd = self.git(&["commit", "--quiet"]);
             cmd.args(&message);
-            return run(cmd, None).map(drop);
+            return run(cmd, None).map(drop).map_err(explain_commit_error);
+        }
+
+        if selected.is_empty() {
+            if !amend {
+                return Err("Aucun fichier choisi.".into());
+            }
+            // Seul le message change.
+            let mut cmd = self.git(&["commit", "--quiet", "--only"]);
+            cmd.args(&message);
+            return run(cmd, None).map(drop).map_err(explain_commit_error);
         }
 
         // `commit --only` relit le fichier sur le disque : il annulerait un
@@ -365,7 +561,8 @@ impl Repo {
             return Err(format!(
                 "{} est retiré du suivi mais existe encore sur le disque : ce cas demande de committer tous les fichiers ensemble.",
                 e.name
-            ));
+            )
+            .into());
         }
 
         // Sélection partielle : `--only` laisse intact ce qui était déjà
@@ -386,13 +583,251 @@ impl Repo {
             undo.args(FROM_STDIN);
             let _ = run(undo, Some(untracked));
         }
-        result
+        result.map_err(explain_commit_error)
+    }
+
+    /// Commit construit dans un index temporaire, comme le fait `git commit
+    /// --only` : on part de HEAD, on y met les fichiers entiers puis les
+    /// lignes choisies, et l'index réel n'est touché qu'après le commit.
+    fn commit_with_temp_index(&self, selected: &[Entry], partial: &[Partial], message: &[OsString]) -> Result<()> {
+        let index = self.git_dir.join("rapidgit-index");
+        let _ = std::fs::remove_file(&index);
+        let with_index = |args: &[&str]| {
+            let mut cmd = self.git(args);
+            cmd.env("GIT_INDEX_FILE", &index);
+            cmd
+        };
+        let result = (|| {
+            if self.has_head() {
+                run(with_index(&["read-tree", "HEAD"]), None)?;
+            }
+            let (gone, kept): (Vec<&Entry>, Vec<&Entry>) = selected.iter().partition(|e| {
+                e.removed_from_index && std::fs::symlink_metadata(self.root.join(e.path.to_os())).is_ok()
+            });
+            let paths = nul_list(kept.iter().flat_map(|e| e.orig.iter().chain([&e.path])));
+            if !paths.is_empty() {
+                let mut add = with_index(&["add", "--all"]);
+                add.args(FROM_STDIN);
+                run(add, Some(paths))?;
+            }
+            let gone = nul_list(gone.iter().map(|e| &e.path));
+            if !gone.is_empty() {
+                let mut rm = with_index(&["rm", "--cached", "--quiet", "--ignore-unmatch"]);
+                rm.args(FROM_STDIN);
+                run(rm, Some(gone))?;
+            }
+            let patch: Vec<u8> = partial.iter().flat_map(|p| p.patch.iter().copied()).collect();
+            run(with_index(&["apply", "--cached", "--whitespace=nowarn", "-"]), Some(patch))
+                .map_err(|e| format!("Les lignes choisies ne s'appliquent plus : rafraîchis (F5) et recommence.\n\n{e}"))?;
+            let mut cmd = with_index(&["commit", "--quiet"]);
+            cmd.args(message);
+            run(cmd, None)
+        })();
+        let _ = std::fs::remove_file(&index);
+        result?;
+        // L'index réel suit le nouveau commit pour ces chemins, et pour eux seuls.
+        let paths = nul_list(
+            selected.iter().chain(partial.iter().map(|p| &p.entry)).flat_map(|e| e.orig.iter().chain([&e.path])),
+        );
+        let mut reset = self.git(&["reset", "--quiet"]);
+        reset.args(FROM_STDIN);
+        run(reset, Some(paths)).map(drop)
     }
 
     fn has_conflict_markers(&self, entry: &Entry) -> bool {
         std::fs::read(self.root.join(entry.path.to_os()))
             .is_ok_and(|b| b.split(|&c| c == b'\n').any(|l| l.starts_with(b"<<<<<<< ")))
     }
+
+    /// Message complet du dernier commit (pour le modifier).
+    pub fn last_message(&self) -> Result<String> {
+        Ok(trimmed(run(self.git(&["log", "-1", "--format=%B"]), None)?))
+    }
+
+    /// Remet les fichiers dans l'état du dernier commit. Les fichiers nouveaux
+    /// sont supprimés du disque.
+    pub fn discard(&self, entries: &[Entry], unborn: bool) -> Result<()> {
+        if let Some(e) = entries.iter().find(|e| e.nested_repo()) {
+            return Err(format!("{} est un autre dépôt Git : supprime-le toi-même si besoin.", e.name).into());
+        }
+        let (new, tracked): (Vec<&Entry>, Vec<&Entry>) = entries.iter().partition(|e| e.untracked || unborn);
+        if !tracked.is_empty() {
+            let mut cmd = self.git(&["restore", "--source=HEAD", "--staged", "--worktree"]);
+            cmd.args(FROM_STDIN);
+            run(cmd, Some(nul_list(tracked.iter().flat_map(|e| e.orig.iter().chain([&e.path])))))?;
+        }
+        if unborn {
+            let staged = nul_list(new.iter().filter(|e| !e.untracked).map(|e| &e.path));
+            if !staged.is_empty() {
+                let mut cmd = self.git(&["rm", "--cached", "--quiet", "--force", "--ignore-unmatch"]);
+                cmd.args(FROM_STDIN);
+                run(cmd, Some(staged))?;
+            }
+        }
+        for e in new {
+            let path = self.root.join(e.path.to_os());
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(format!("Impossible de supprimer {} : {err}", e.name).into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Ajoute un motif au `.gitignore` racine.
+    pub fn ignore(&self, pattern: &str) -> Result<()> {
+        let file = self.root.join(".gitignore");
+        let mut text = std::fs::read(&file).unwrap_or_default();
+        if text.split(|&c| c == b'\n').any(|l| l.strip_suffix(b"\r").unwrap_or(l) == pattern.as_bytes()) {
+            return Ok(());
+        }
+        if !text.is_empty() && !text.ends_with(b"\n") {
+            text.push(b'\n');
+        }
+        text.extend_from_slice(pattern.as_bytes());
+        text.push(b'\n');
+        std::fs::write(&file, text).map_err(|e| format!("Impossible d'écrire .gitignore : {e}").into())
+    }
+
+    // ----------------------------------------------------------- branches
+
+    pub fn branches(&self) -> Result<Vec<Branch>> {
+        let out = run(
+            self.git(&[
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=%(HEAD)%00%(refname)%00%(refname:short)%00%(upstream:short)%00%(symref)",
+                "refs/heads",
+                "refs/remotes",
+            ]),
+            None,
+        )?;
+        let text = String::from_utf8_lossy(&out);
+        let mut branches = Vec::new();
+        for line in text.lines() {
+            let f: Vec<&str> = line.split('\0').collect();
+            let [head, full, short, upstream, symref] = f[..] else { continue };
+            if !symref.is_empty() {
+                continue; // origin/HEAD
+            }
+            branches.push(Branch {
+                name: short.to_owned(),
+                remote: full.starts_with("refs/remotes/"),
+                current: head == "*",
+                upstream: (!upstream.is_empty()).then(|| upstream.to_owned()),
+            });
+        }
+        Ok(branches)
+    }
+
+    /// Passe sur `name`. Une branche distante crée la branche locale qui la suit.
+    pub fn switch(&self, name: &str, remote: bool) -> Result<()> {
+        let args: &[&str] = if remote { &["switch", "--quiet", "--track", name] } else { &["switch", "--quiet", name] };
+        run(self.git(args), None).map(drop).map_err(explain_local_error)
+    }
+
+    pub fn create_branch(&self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if run(self.git(&["check-ref-format", "--branch", name]), None).is_err() {
+            return Err(format!("« {name} » n'est pas un nom de branche valide.").into());
+        }
+        run(self.git(&["switch", "--quiet", "-c", name]), None).map(drop).map_err(explain_local_error)
+    }
+
+    pub fn delete_branch(&self, name: &str, force: bool) -> Result<()> {
+        run(self.git(&["branch", if force { "-D" } else { "-d" }, name]), None).map(drop).map_err(|e| {
+            if e.contains("not fully merged") {
+                GitError::new(
+                    ErrorKind::NotMerged,
+                    format!("La branche {name} contient des commits qui ne sont nulle part ailleurs. Les supprimer les perdrait."),
+                )
+            } else {
+                e
+            }
+        })
+    }
+
+    // ----------------------------------------------------------- historique
+
+    pub fn log(&self, limit: usize) -> Result<Vec<Commit>> {
+        if !self.has_head() {
+            return Ok(Vec::new());
+        }
+        let out = run(
+            self.git(&["log", "-z", &format!("-n{limit}"), "--format=%H%x1f%h%x1f%an%x1f%at%x1f%s"]),
+            None,
+        )?;
+        // Les commits qu'aucune branche distante ne contient encore.
+        let local: HashSet<String> = run(self.git(&["rev-list", "HEAD", "--not", "--remotes"]), None)
+            .map(|o| String::from_utf8_lossy(&o).lines().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&out);
+        Ok(text
+            .split('\0')
+            .filter_map(|rec| {
+                let f: Vec<&str> = rec.trim_start_matches('\n').split('\x1f').collect();
+                let [id, short, author, time, summary] = f[..] else { return None };
+                Some(Commit {
+                    local_only: local.contains(id),
+                    id: id.to_owned(),
+                    short: short.to_owned(),
+                    author: author.to_owned(),
+                    time: time.parse().unwrap_or(0),
+                    summary: summary.to_owned(),
+                })
+            })
+            .collect())
+    }
+
+    /// Message et diff d'un commit (par rapport à son premier parent).
+    pub fn show(&self, id: &str) -> Result<(String, Diff)> {
+        let cmd = self.git(&[
+            "show",
+            "--no-color",
+            "--no-ext-diff",
+            "-M",
+            "-m",
+            "--first-parent",
+            "--format=%B%x00",
+            id,
+            "--",
+        ]);
+        let Some(out) = read_limited(cmd)? else {
+            return Ok((String::new(), Diff::message("Commit trop gros pour être affiché.")));
+        };
+        let split = out.iter().position(|&b| b == 0).unwrap_or(0);
+        let message = String::from_utf8_lossy(&out[..split]).trim().to_owned();
+        let diff = Diff::parse_multi(out.get(split + 1..).unwrap_or_default());
+        Ok((message, diff))
+    }
+
+    // ----------------------------------------------------------- stash
+
+    /// `git stash` passe ses propres motifs en interne : avec
+    /// GIT_LITERAL_PATHSPECS, il oublierait les fichiers non suivis.
+    fn stash_command(&self, args: &[&str]) -> Command {
+        let mut cmd = self.git(&["stash"]);
+        cmd.args(args).env_remove("GIT_LITERAL_PATHSPECS");
+        cmd
+    }
+
+    pub fn stash(&self) -> Result<()> {
+        run(self.stash_command(&["push", "--include-untracked", "--quiet"]), None).map(drop)
+    }
+
+    pub fn stash_pop(&self) -> Result<()> {
+        match run(self.stash_command(&["pop", "--quiet"]), None) {
+            Ok(_) => Ok(()),
+            Err(e) if e.contains("CONFLICT") || e.contains("conflict") => Err(GitError::new(
+                ErrorKind::Conflict,
+                "Les changements mis de côté entrent en conflit. Corrige les fichiers marqués « ! » : le stash est conservé, supprime-le ensuite avec « git stash drop ».",
+            )),
+            Err(e) => Err(explain_local_error(e)),
+        }
+    }
+
+    // ----------------------------------------------------------- réseau
 
     pub fn fetch(&self, cancel: &Canceller) -> Result<()> {
         self.network(&["fetch"], cancel)
@@ -411,8 +846,29 @@ impl Repo {
     }
 
     pub fn push(&self, cancel: &Canceller, status: &Status) -> Result<()> {
+        self.push_ext(cancel, status, false)
+    }
+
+    /// `force` remplace la branche distante, mais seulement si elle n'a pas
+    /// bougé depuis le dernier fetch (`--force-with-lease`).
+    pub fn push_ext(&self, cancel: &Canceller, status: &Status, force: bool) -> Result<()> {
+        let mut args = vec!["push".to_owned()];
+        if force {
+            args.push("--force-with-lease".into());
+        }
         if status.ahead_behind.is_some() {
-            return self.network(&["push"], cancel);
+            // Branche suivie sous un autre nom : `push.default=simple` (le
+            // réglage par défaut) refuserait. On nomme la destination.
+            if let Some(branch) = &status.branch
+                && self.config("push.default").is_none()
+                && let Some(remote) = self.config(&format!("branch.{branch}.remote"))
+                && let Some(merge) = self.config(&format!("branch.{branch}.merge"))
+                && merge.strip_prefix("refs/heads/") != Some(branch.as_str())
+            {
+                args.extend([remote, format!("HEAD:{merge}")]);
+            }
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            return self.network(&args, cancel);
         }
         // Branche jamais publiée : on la crée sur le dépôt distant.
         let remotes = trimmed(run(self.git(&["remote"]), None)?);
@@ -426,7 +882,9 @@ impl Repo {
                 _ => return Err("Plusieurs dépôts distants et aucun « origin » : fais le premier push dans le terminal.".into()),
             }
         };
-        self.network(&["push", "--set-upstream", remote, "HEAD"], cancel)
+        args.extend(["--set-upstream".into(), remote.into(), "HEAD".into()]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.network(&args, cancel)
     }
 
     fn network(&self, args: &[&str], cancel: &Canceller) -> Result<()> {
@@ -444,7 +902,7 @@ impl Repo {
         let stdout = child.stdout.take().expect("stdout redirigé");
         let mut stderr = child.stderr.take().expect("stderr redirigé");
         {
-            let mut state = cancel.0.lock().unwrap();
+            let mut state = cancel.state();
             if state.cancelled {
                 kill_tree(&mut child);
             }
@@ -461,7 +919,7 @@ impl Repo {
 
         // Les tubes sont fermés : git a fini ou est sur le point de finir.
         let (exit, cancelled) = {
-            let mut state = cancel.0.lock().unwrap();
+            let mut state = cancel.state();
             let mut child = state.child.take().expect("processus enregistré");
             (child.wait().map_err(|e| e.to_string())?, state.cancelled)
         };
@@ -469,34 +927,123 @@ impl Repo {
             return Ok(());
         }
         if cancelled {
-            return Err("Opération annulée.".into());
+            return Err(GitError::new(ErrorKind::Cancelled, "Opération annulée."));
         }
         let err = clean_stderr(&err);
         let out = String::from_utf8_lossy(&out);
         if out.contains("CONFLICT") {
-            return Err("Le pull a créé des conflits. Corrige les fichiers marqués « ! » dans ton éditeur, puis committe la fusion.".into());
+            return Err(GitError::new(
+                ErrorKind::Conflict,
+                "Le pull a créé des conflits. Corrige les fichiers marqués « ! » dans ton éditeur, puis committe la fusion.",
+            ));
         }
         Err(explain_network_error(if err.is_empty() { out.trim() } else { &err }))
     }
 }
 
+fn hinted(kind: ErrorKind, hint: &str, err: &str) -> GitError {
+    GitError::new(kind, format!("{hint}\n\n{err}"))
+}
+
 /// Ajoute une piste de solution aux erreurs courantes.
-fn explain_network_error(err: &str) -> String {
+fn explain_network_error(err: &str) -> GitError {
     let has = |needles: &[&str]| needles.iter().any(|n| err.contains(n));
-    let hint = if has(&["could not read Username", "could not read Password", "Authentication failed", "terminal prompts disabled"]) {
-        "Git n'a pas d'identifiants pour ce dépôt. Avec GitHub CLI : « gh auth login », puis « gh auth setup-git »."
+    if has(&["could not read Username", "could not read Password", "Authentication failed", "terminal prompts disabled"]) {
+        hinted(
+            ErrorKind::Auth,
+            "Git n'a pas d'identifiants pour ce dépôt. Avec GitHub CLI : « gh auth login », puis « gh auth setup-git ».",
+            err,
+        )
     } else if has(&["Permission denied (publickey", "Host key verification failed"]) {
-        "Connexion SSH refusée. Essaie « ssh -T git@github.com » dans un terminal pour charger ta clé ou accepter l'hôte."
+        hinted(
+            ErrorKind::Ssh,
+            "Connexion SSH refusée. Essaie « ssh -T git@github.com » dans un terminal pour charger ta clé ou accepter l'hôte.",
+            err,
+        )
+    } else if has(&["stale info"]) {
+        hinted(
+            ErrorKind::Rejected,
+            "La branche distante a changé depuis ton dernier fetch : le push forcé est annulé pour ne rien écraser. Fais un fetch et regarde ce qui a changé.",
+            err,
+        )
     } else if has(&["[rejected]", "non-fast-forward", "fetch first"]) {
-        "Le dépôt distant contient des commits que tu n'as pas. Fais un pull d'abord."
+        hinted(ErrorKind::Rejected, "Le dépôt distant contient des commits que tu n'as pas. Fais un pull d'abord.", err)
     } else if has(&["Could not resolve host", "Couldn't connect", "Failed to connect", "Could not resolve hostname"]) {
-        "Serveur injoignable. Vérifie ta connexion."
+        hinted(ErrorKind::Offline, "Serveur injoignable. Vérifie ta connexion.", err)
     } else if has(&["would be overwritten by merge"]) {
-        "Le pull écraserait des changements non committés. Committe-les d'abord."
+        hinted(
+            ErrorKind::WouldOverwrite,
+            "Le pull écraserait des changements non committés. Committe-les ou mets-les de côté d'abord.",
+            err,
+        )
     } else {
-        return err.to_owned();
+        err.into()
+    }
+}
+
+fn explain_local_error(e: GitError) -> GitError {
+    if e.contains("would be overwritten") {
+        hinted(
+            ErrorKind::WouldOverwrite,
+            "Des changements non committés seraient écrasés. Committe-les ou mets-les de côté d'abord.",
+            &e,
+        )
+    } else if e.contains("already exists") {
+        hinted(ErrorKind::Other, "Une branche de ce nom existe déjà.", &e)
+    } else {
+        e
+    }
+}
+
+fn explain_commit_error(e: GitError) -> GitError {
+    if e.kind != ErrorKind::Other {
+        return e;
+    }
+    let has = |needles: &[&str]| needles.iter().any(|n| e.contains(n));
+    if has(&["gpg failed to sign", "error: gpg", "failed to write commit object", "signing failed", "ssh-keygen"]) {
+        hinted(
+            ErrorKind::Signing,
+            "La signature du commit a échoué. Sans terminal, ton outil de signature ne peut pas demander ta phrase secrète : utilise un pinentry graphique (pinentry-mac sous macOS) ou un agent déjà déverrouillé.",
+            &e,
+        )
+    } else if has(&["Please tell me who you are", "empty ident name"]) {
+        hinted(
+            ErrorKind::Other,
+            "Git ne connaît pas ton nom. Dans un terminal : git config --global user.name \"Ton Nom\" puis git config --global user.email toi@exemple.com",
+            &e,
+        )
+    } else {
+        e
+    }
+}
+
+/// Motif de `.gitignore` qui désigne exactement `path` (ou son extension, ou
+/// son dossier).
+pub fn ignore_pattern(path: &RepoPath, kind: IgnoreKind) -> Option<String> {
+    let text = path.display();
+    let text = text.trim_end_matches('/');
+    let escape = |s: &str| {
+        let mut out = String::new();
+        for c in s.chars() {
+            if matches!(c, '*' | '?' | '[' | ']' | '\\' | '!' | '#') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        if out.ends_with(' ') {
+            out.insert(out.len() - 1, '\\');
+        }
+        out
     };
-    format!("{hint}\n\n{err}")
+    match kind {
+        IgnoreKind::File => Some(format!("/{}", escape(text))),
+        IgnoreKind::Folder => text.rsplit_once('/').map(|(dir, _)| format!("/{}/", escape(dir))),
+        IgnoreKind::Extension => {
+            let name = text.rsplit('/').next()?;
+            let (stem, ext) = name.rsplit_once('.')?;
+            (!stem.is_empty() && !ext.is_empty()).then(|| format!("*.{}", escape(ext)))
+        }
+    }
 }
 
 /// Un fichier que le commit de fusion contiendra forcément, mais que
@@ -568,6 +1115,9 @@ pub fn parse_status(bytes: &[u8]) -> Status {
             status.entries[i].change = Change::Modified;
             status.entries[i].removed_from_index = false;
             continue;
+        }
+        if untracked {
+            status.untracked += 1;
         }
         index.insert(path.clone(), status.entries.len());
         status.entries.push(Entry {

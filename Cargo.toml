@@ -14,7 +14,9 @@ path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "system_fonts", "links", "glow", "wayland", "x11"] }
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 rfd = "0.18"
+syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Active les décorations de fenêtre sous Wayland (GNOME).
@@ -33,3 +35,15 @@ panic = "abort"
 # Dépendances optimisées même en debug : l'interface reste fluide.
 [profile.dev.package."*"]
 opt-level = 2
+
+# Paquets d'installation : `cargo install cargo-packager`, puis
+# `cargo packager --release` (.app et .dmg sous macOS, installateur sous
+# Windows, .deb et AppImage sous Linux). L'icône vient de
+# `cargo run --example icone`.
+[package.metadata.packager]
+product-name = "RapidGit"
+identifier = "app.rapidgit.desktop"
+category = "DeveloperTool"
+icons = ["assets/icon.png"]
+out-dir = "dist"
+before-packaging-command = "cargo build --release"

@@ -2,4 +2,8 @@ pub mod app;
 pub mod config;
 pub mod diff;
 pub mod git;
+pub mod highlight;
+pub mod icon;
+pub mod system;
+pub mod watch;
 pub mod worker;
