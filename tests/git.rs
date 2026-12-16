@@ -24,6 +24,9 @@ fn identity(dir: &Path) {
     sh(dir, &["config", "user.name", "Test"]);
     sh(dir, &["config", "user.email", "test@example.com"]);
     sh(dir, &["config", "commit.gpgsign", "false"]);
+    // Git pour Windows convertit les fins de ligne par défaut : les tests
+    // comparent des octets exacts.
+    sh(dir, &["config", "core.autocrlf", "false"]);
 }
 
 fn pick(st: &Status, names: &[&str]) -> Vec<Entry> {
@@ -63,20 +66,23 @@ fn pair(tmp: &Path) -> (PathBuf, PathBuf) {
 fn premier_commit_partiel_et_noms_difficiles() {
     let t = tempfile::tempdir().unwrap();
     let repo = init(t.path());
-    let names = ["*.rs", "été à Paris.txt", "autre.rs", "-tiret"];
+    // Un nom qui est aussi un motif glob, et un fichier que ce motif attraperait
+    // s'il était pris comme motif. Windows interdit « * » dans les noms.
+    let (glob, other) = if cfg!(windows) { ("[ab].rs", "a.rs") } else { ("*.rs", "autre.rs") };
+    let names = [glob, "été à Paris.txt", other, "-tiret"];
     for n in names {
         fs::write(t.path().join(n), "x\n").unwrap();
     }
     let st = repo.status(false).unwrap();
     assert!(st.unborn);
     assert_eq!(st.entries.len(), 4);
-    let sel = pick(&st, &["*.rs", "été à Paris.txt", "-tiret"]);
+    let sel = pick(&st, &[glob, "été à Paris.txt", "-tiret"]);
     assert_eq!(repo.diff(&sel[0], true).unwrap().added, 1);
     repo.commit(&sel, false, "-m piège", "# pas un commentaire", st.operation).unwrap();
 
-    // « *.rs » n'a pas embarqué autre.rs.
+    // Le motif n'a pas embarqué l'autre fichier.
     let st = repo.status(false).unwrap();
-    assert_eq!(st.entries.iter().map(|e| &e.name[..]).collect::<Vec<_>>(), ["autre.rs"]);
+    assert_eq!(st.entries.iter().map(|e| &e.name[..]).collect::<Vec<_>>(), [other]);
     assert_eq!(sh(t.path(), &["log", "-1", "--format=%B"]), "-m piège\n\n# pas un commentaire");
 }
 
@@ -362,12 +368,14 @@ fn stash_et_gitignore() {
 
     fs::create_dir_all(t.path().join("build/sous")).unwrap();
     fs::write(t.path().join("build/sous/x.o"), "").unwrap();
-    fs::write(t.path().join("[a]*.log"), "").unwrap();
+    // Windows interdit « * » dans les noms : les crochets suffisent à piéger.
+    let log_name = if cfg!(windows) { "[a]b.log" } else { "[a]*.log" };
+    fs::write(t.path().join(log_name), "").unwrap();
     let st = repo.status(false).unwrap();
     let obj = pick(&st, &["build/sous/x.o"]).remove(0);
     assert_eq!(ignore_pattern(&obj.path, IgnoreKind::Folder).as_deref(), Some("/build/sous/"));
     assert_eq!(ignore_pattern(&obj.path, IgnoreKind::Extension).as_deref(), Some("*.o"));
-    let log = pick(&st, &["[a]*.log"]).remove(0);
+    let log = pick(&st, &[log_name]).remove(0);
     let pattern = ignore_pattern(&log.path, IgnoreKind::File).unwrap();
     repo.ignore(&pattern).unwrap();
     repo.ignore(&pattern).unwrap();
