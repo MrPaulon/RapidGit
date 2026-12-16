@@ -10,7 +10,8 @@ fn main() -> eframe::Result {
             .with_title("RapidGit")
             .with_app_id("rapidgit")
             .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([760.0, 480.0]),
+            .with_min_inner_size([760.0, 480.0])
+            .with_icon(egui::IconData { rgba: rapidgit::icon::rgba(256), width: 256, height: 256 }),
         ..Default::default()
     };
     eframe::run_native(
