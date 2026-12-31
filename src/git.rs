@@ -182,6 +182,8 @@ pub struct Commit {
     pub author: String,
     /// Secondes depuis 1970.
     pub time: i64,
+    /// Heure locale : `2026-12-31 23:52`.
+    pub date: String,
     pub summary: String,
     /// Absent de toutes les branches distantes.
     pub local_only: bool,
@@ -771,7 +773,13 @@ impl Repo {
             return Ok(Vec::new());
         }
         let out = run(
-            self.git(&["log", "-z", &format!("-n{limit}"), "--format=%H%x1f%h%x1f%an%x1f%at%x1f%s"]),
+            self.git(&[
+                "log",
+                "-z",
+                &format!("-n{limit}"),
+                "--date=format-local:%Y-%m-%d %H:%M",
+                "--format=%H%x1f%h%x1f%an%x1f%at%x1f%ad%x1f%s",
+            ]),
             None,
         )?;
         // Les commits qu'aucune branche distante ne contient encore.
@@ -783,13 +791,14 @@ impl Repo {
             .split('\0')
             .filter_map(|rec| {
                 let f: Vec<&str> = rec.trim_start_matches('\n').split('\x1f').collect();
-                let [id, short, author, time, summary] = f[..] else { return None };
+                let [id, short, author, time, date, summary] = f[..] else { return None };
                 Some(Commit {
                     local_only: local.contains(id),
                     id: id.to_owned(),
                     short: short.to_owned(),
                     author: author.to_owned(),
                     time: time.parse().unwrap_or(0),
+                    date: date.to_owned(),
                     summary: summary.to_owned(),
                 })
             })

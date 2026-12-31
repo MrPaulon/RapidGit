@@ -12,6 +12,9 @@ use crate::diff::Diff;
 use crate::git::{Branch, Canceller, Commit, Entry, Fingerprint, GitError, Operation, Partial, Repo, RepoPath, Result, Status};
 use crate::highlight;
 
+/// Nombre de commits lus pour l'historique.
+pub const LOG_LIMIT: usize = 500;
+
 pub struct CommitRequest {
     /// Fichiers pris en entier.
     pub entries: Vec<Entry>,
@@ -296,7 +299,7 @@ impl Worker {
 
     pub fn log(&self, session: u64, repo: &Repo) {
         let repo = repo.clone();
-        self.query(move || Event::Log { session, result: repo.log(500) });
+        self.query(move || Event::Log { session, result: repo.log(LOG_LIMIT) });
     }
 
     pub fn last_message(&self, session: u64, repo: &Repo) {

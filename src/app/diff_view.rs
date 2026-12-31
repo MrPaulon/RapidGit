@@ -153,7 +153,7 @@ pub fn show_diff(ui: &mut Ui, diff: &Diff, opts: &DiffOptions, p: &Palette) -> O
     let font = TextStyle::Monospace.resolve(ui.style());
     let char_width = ui.painter().layout_no_wrap("0".repeat(50), font.clone(), p.text).size().x / 50.0;
     let digits = diff.lines.iter().rev().take(200).map(|l| l.old.max(l.new)).max().unwrap_or(0).max(999).ilog10() as f32 + 1.0;
-    let select_w = if opts.excluded.is_some() { SELECT } else { 0.0 };
+    let select_w = if opts.excluded.is_some() { SELECT } else { 6.0 };
     let number_width = digits * char_width + 14.0;
     let gutter = select_w + number_width * 2.0;
     let text_x = gutter + 22.0;
@@ -211,7 +211,7 @@ pub fn show_diff(ui: &mut Ui, diff: &Diff, opts: &DiffOptions, p: &Palette) -> O
         let galley = ui.painter().layout_job(line_job(text, line, opts.search, &style));
         let (x, from) = match line.kind {
             Kind::File => (clip.left() + 16.0, 0.0),
-            Kind::Hunk => (clip.left() + select_w + 14.0, 0.0),
+            Kind::Hunk => (clip.left() + if opts.excluded.is_some() { SELECT + 14.0 } else { 16.0 }, 0.0),
             _ => (left + text_x, gutter + 20.0),
         };
         let width = galley.size().x;

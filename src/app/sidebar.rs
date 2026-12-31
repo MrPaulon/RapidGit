@@ -91,6 +91,7 @@ impl RapidGit {
                 Operation::Merge => "Terminer la fusion".to_owned(),
                 _ if open.amend && n == 0 => "Modifier le message".to_owned(),
                 _ if open.amend => "Modifier le dernier commit".to_owned(),
+                _ if n == 0 => "Committer".to_owned(),
                 _ => format!("Committer {}", count(n, "fichier")),
             };
             if wide_button(ui, Look::Primary, can_commit, &label).clicked() {
@@ -110,13 +111,16 @@ impl RapidGit {
             let any_partial = open.visible.iter().any(|&i| open.checked[i] && open.is_partial(&open.status.entries[i].path));
             let check = if any_partial { Check::Part } else { Check::of(on, shown) };
             let label = match shown {
-                0 => "Aucun changement".to_owned(),
+                0 if open.status.entries.is_empty() => "Aucun changement".to_owned(),
+                0 => "Aucun fichier ne correspond".to_owned(),
                 _ => format!("{} sur {shown} inclus", count(on, "fichier")),
             };
             ui.horizontal(|ui| {
                 ui.set_min_height(32.0);
-                ui.add_enabled_ui(shown > 0 && !committing, |ui| {
-                    if checkbox(ui, check, "Tout inclure").on_hover_text("Tout inclure ou tout exclure").clicked() {
+                ui.add_enabled_ui(!committing, |ui| {
+                    if shown > 0
+                        && checkbox(ui, check, "Tout inclure").on_hover_text("Tout inclure ou tout exclure").clicked()
+                    {
                         for &i in &open.visible.clone() {
                             open.set_checked(i, check != Check::On);
                         }
@@ -249,7 +253,8 @@ fn commit_hint(open: &Open, ready: bool, no_summary: bool) -> String {
     }
     if !ready && open.status.operation == Operation::None {
         if n == 0 && !open.amend {
-            return "Inclus au moins un fichier.".into();
+            let empty = open.status.entries.is_empty();
+            return if empty { "Aucun fichier à committer." } else { "Inclus au moins un fichier." }.into();
         }
         if no_summary {
             return "Écris un résumé pour committer.".into();

@@ -290,28 +290,28 @@ pub fn relative_time(secs: i64) -> String {
     }
 }
 
-/// Date lisible (UTC), sans dépendance : AAAA-MM-JJ HH:MM.
-pub fn date_time(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    // Algorithme de Howard Hinnant, jours → date civile.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", rem / 3600, rem % 3600 / 60)
+/// `2026-12-31 23:52` devient « 31 décembre 2026, 23:52 ».
+pub fn long_date(date: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre",
+        "décembre",
+    ];
+    let parts = || {
+        let (day, time) = date.split_once(' ')?;
+        let [year, month, day] = day.split('-').collect::<Vec<_>>()[..] else { return None };
+        let month = MONTHS.get(month.parse::<usize>().ok()?.checked_sub(1)?)?;
+        let day = if day == "01" { "1er" } else { day.trim_start_matches('0') };
+        Some(format!("{day} {month} {year}, {time}"))
+    };
+    parts().unwrap_or_else(|| date.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn date() {
-        assert_eq!(super::date_time(0), "1970-01-01 00:00 UTC");
-        assert_eq!(super::date_time(1_700_000_000), "2023-11-14 22:13 UTC");
+        assert_eq!(super::long_date("2026-12-31 23:52"), "31 décembre 2026, 23:52");
+        assert_eq!(super::long_date("2027-08-01 07:05"), "1er août 2027, 07:05");
+        assert_eq!(super::long_date("?"), "?");
     }
 }

@@ -541,7 +541,10 @@ impl RapidGit {
                 Event::Log { session, result } if session == self.session => {
                     if let Some(open) = &mut self.open {
                         match result {
-                            Ok(log) => {
+                            Ok(mut log) => {
+                                // Un commit local n'est jamais l'ancêtre d'un commit poussé :
+                                // les regrouper respecte l'ordre de l'historique.
+                                log.sort_by_key(|c| !c.local_only);
                                 open.history = log;
                                 if open.commit_selected.is_none()
                                     && let Some(first) = open.history.first()
