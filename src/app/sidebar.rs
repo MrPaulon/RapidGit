@@ -7,9 +7,10 @@ use eframe::egui::{
 
 use super::theme::{medium, palette, semibold};
 use super::widgets::{
-    Check, Look, change_mark, checkbox, count, dots_menu, file_label, hover_name, search_field, wide_button,
+    Check, Look, change_mark, checkbox, count, dots_menu, file_label, hover_name, one_line,
+    search_field, wide_button,
 };
-use super::{Action, MANY_UNTRACKED, Open, ROW, RapidGit, Tab};
+use super::{Action, MANY_UNTRACKED, Open, ROW, RapidGit, Row, Tab};
 use crate::git::{Entry, IgnoreKind, Operation, ignore_pattern};
 use crate::worker::JobKind;
 
@@ -48,7 +49,9 @@ impl RapidGit {
             ui.spacing_mut().item_spacing.y = 10.0;
             let merge = open.status.operation == Operation::Merge;
             ui.add_enabled_ui(!committing, |ui| {
-                let hint = if merge { "Résumé (facultatif pour une fusion)" } else { "Résumé du commit" };
+                let prepared = open.status.merge_summary.as_deref();
+                let hint = if merge { prepared.unwrap_or("Résumé (facultatif)") } else { "Résumé du commit" };
+                let hint = RichText::new(hint);
                 let summary = ui.add(
                     TextEdit::singleline(&mut draft.summary)
                         .hint_text(hint)
@@ -106,6 +109,9 @@ impl RapidGit {
             if ui.add(search_field(&mut open.filter, "Filtrer les fichiers", p)).changed() {
                 open.refilter();
             }
+            if open.status.operation == Operation::Merge {
+                return;
+            }
             let shown = open.visible.len();
             let on = open.visible.iter().filter(|&&i| open.checked[i]).count();
             let any_partial = open.visible.iter().any(|&i| open.checked[i] && open.is_partial(&open.status.entries[i].path));
@@ -160,19 +166,30 @@ impl RapidGit {
             }
         });
 
+        let merging = open.status.operation == Operation::Merge;
         let selected = open.selected_index();
         let mut toggled: Option<(usize, bool)> = None;
         ui.spacing_mut().item_spacing.y = 0.0;
         let mut area = ScrollArea::vertical().id_salt("fichiers").auto_shrink(false);
         if std::mem::take(&mut open.scroll_to_selected)
-            && let Some(row) = selected.and_then(|i| open.visible.binary_search(&i).ok())
+            && let Some(row) = selected.and_then(|i| open.rows.iter().position(|&r| r == Row::File(i)))
         {
             // Garde la ligne choisie au milieu de la liste.
             area = area.vertical_scroll_offset((row as f32 * ROW - ui.available_height() / 2.0).max(0.0));
         }
-        area.show_rows(ui, ROW, open.visible.len(), |ui, rows| {
+        area.show_rows(ui, ROW, open.rows.len(), |ui, rows| {
             for row in rows {
-                let i = open.visible[row];
+                let i = match open.rows[row] {
+                    Row::File(i) => i,
+                    Row::Title(group, n) => {
+                        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+                        let text = format!("{}, {}", group.title(), count(n, "fichier"));
+                        let text = one_line(ui, &text, medium(12.5), p.dim, rect.width() - 28.0);
+                        let at = rect.left_bottom() + vec2(14.0, -6.0 - text.size().y);
+                        ui.painter().galley(at, text, p.dim);
+                        continue;
+                    }
+                };
                 let entry = &open.status.entries[i];
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
                 if selected == Some(i) {
@@ -188,14 +205,22 @@ impl RapidGit {
                 );
                 child.spacing_mut().item_spacing.x = 10.0;
                 let partial = open.checked[i] && open.is_partial(&entry.path);
-                let check = if partial { Check::Part } else if open.checked[i] { Check::On } else { Check::Off };
-                child.add_enabled_ui(!committing, |ui| {
+                // Un conflit entre dans la fusion dès qu'il est corrigé.
+                let blocked = merging && entry.unresolved;
+                let check = match open.checked[i] && !blocked {
+                    false => Check::Off,
+                    true if partial => Check::Part,
+                    true => Check::On,
+                };
+                child.add_enabled_ui(!committing && !blocked, |ui| {
                     let r = checkbox(ui, check, &format!("Inclure {}", entry.name));
                     if r.clicked() {
                         toggled = Some((i, check != Check::On));
                     }
                     if partial {
                         r.on_hover_text("Seules certaines lignes seront committées");
+                    } else if blocked {
+                        r.on_disabled_hover_text("Retire d'abord les marqueurs de conflit (<<<<<<<)");
                     }
                 });
                 child.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -250,6 +275,12 @@ fn commit_hint(open: &Open, ready: bool, no_summary: bool) -> String {
     let amend_files = open.amend && n > 0;
     if open.status.operation == Operation::Other {
         return "Termine d'abord l'opération en cours dans le terminal.".into();
+    }
+    match open.status.unresolved() {
+        0 => {}
+        _ if open.status.operation != Operation::Merge => {}
+        1 => return "Possible quand le dernier fichier sera corrigé.".into(),
+        n => return format!("Possible quand les {n} fichiers seront corrigés."),
     }
     if !ready && open.status.operation == Operation::None {
         if n == 0 && !open.amend {

@@ -128,6 +128,8 @@ pub struct Entry {
     pub removed_from_index: bool,
     /// L'index diffère du dernier commit.
     pub staged: bool,
+    /// Contient encore des marqueurs de conflit (`<<<<<<<`).
+    pub unresolved: bool,
 }
 
 impl Entry {
@@ -166,6 +168,24 @@ pub struct Status {
     pub untracked: usize,
     /// Dernier fetch réussi, en secondes depuis 1970.
     pub fetched: Option<i64>,
+    /// Pendant une fusion, le résumé que git a préparé.
+    pub merge_summary: Option<String>,
+}
+
+impl Status {
+    pub fn unresolved(&self) -> usize {
+        self.entries.iter().filter(|e| e.unresolved).count()
+    }
+
+    /// Ce que l'on fusionne, d'après « Merge branch 'x' of … ».
+    pub fn merge_source(&self) -> Option<&str> {
+        let summary = self.merge_summary.as_deref()?;
+        let (_, rest) = summary.split_once('\'')?;
+        let (name, rest) = rest.split_once('\'')?;
+        // Un pull nomme la branche sans son dépôt distant.
+        let upstream = self.upstream.as_deref().filter(|u| u.split_once('/').is_some_and(|(_, b)| b == name));
+        Some(if rest.starts_with(" of ") { upstream.unwrap_or(name) } else { name })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -435,6 +455,13 @@ impl Repo {
             .map(|b| b.split(|&c| c == b'\n').filter(|l| !l.is_empty()).count())
             .unwrap_or(0);
         status.fetched = self.last_fetch();
+        if status.operation == Operation::Merge {
+            let message = std::fs::read(self.git_dir.join("MERGE_MSG")).unwrap_or_default();
+            status.merge_summary = String::from_utf8_lossy(&message).lines().next().map(str::to_owned);
+        }
+        for entry in status.entries.iter_mut().filter(|e| e.change == Change::Conflicted) {
+            entry.unresolved = self.has_conflict_markers(entry);
+        }
         Ok(status)
     }
 
@@ -831,6 +858,12 @@ impl Repo {
         Ok((message, diff))
     }
 
+    /// Revient à l'état d'avant la fusion. Les changements qui n'en font pas
+    /// partie restent en place.
+    pub fn abort_merge(&self) -> Result<()> {
+        run(self.git(&["merge", "--abort"]), None).map(drop)
+    }
+
     // ----------------------------------------------------------- stash
 
     /// `git stash` passe ses propres motifs en interne : avec
@@ -1169,6 +1202,7 @@ pub fn parse_status(bytes: &[u8]) -> Status {
             change,
             untracked,
             staged: !untracked && x != b'.',
+            unresolved: false,
             removed_from_index: x == b'D' && rec[0] != b'u',
         });
     }

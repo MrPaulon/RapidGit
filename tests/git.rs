@@ -526,3 +526,42 @@ fn date_du_dernier_fetch_reussi() {
     assert!(repo.fetch(&Canceller::default()).is_err());
     assert_eq!(repo.status(false).unwrap().fetched, None);
 }
+
+#[test]
+fn abandonner_une_fusion() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, b) = pair(t.path());
+    let (ra, rb) = (Repo::open(&a).unwrap(), Repo::open(&b).unwrap());
+    let c = Canceller::default();
+    fs::write(b.join("libre.txt"), "1\n").unwrap();
+    fs::write(b.join("f.txt"), "distant\n").unwrap();
+    commit_all(&rb, "distant");
+    rb.push(&c, &rb.status(false).unwrap()).unwrap();
+    fs::write(a.join("a-part.txt"), "1\n").unwrap();
+    fs::write(a.join("f.txt"), "local\n").unwrap();
+    commit_all(&ra, "local");
+    let head = sh(&a, &["rev-parse", "HEAD"]);
+    fs::write(a.join("a-part.txt"), "2\n").unwrap();
+
+    let st = ra.status(false).unwrap();
+    assert_eq!((st.merge_summary.as_deref(), st.merge_source()), (None, None));
+    assert_eq!(ra.pull(&c, &st).unwrap_err().kind, ErrorKind::Conflict);
+    let st = ra.status(false).unwrap();
+    assert_eq!(st.operation, Operation::Merge);
+    assert_eq!(st.merge_source(), Some("origin/main"));
+    assert_eq!(st.unresolved(), 1);
+    assert!(pick(&st, &["f.txt"])[0].unresolved);
+
+    fs::write(a.join("f.txt"), "corrigé\n").unwrap();
+    assert_eq!(ra.status(false).unwrap().unresolved(), 0);
+
+    ra.abort_merge().unwrap();
+    let st = ra.status(false).unwrap();
+    assert_eq!(st.operation, Operation::None);
+    assert_eq!(st.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a-part.txt"]);
+    assert_eq!(fs::read_to_string(a.join("f.txt")).unwrap(), "local\n");
+    assert_eq!(fs::read_to_string(a.join("a-part.txt")).unwrap(), "2\n");
+    assert!(!a.join("libre.txt").exists());
+    assert_eq!(sh(&a, &["rev-parse", "HEAD"]), head);
+    assert!(ra.abort_merge().is_err());
+}

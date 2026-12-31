@@ -19,6 +19,8 @@ use crate::git::{Change, Entry};
 pub enum Look {
     Plain,
     Primary,
+    /// Détruit quelque chose.
+    Danger,
 }
 
 pub fn button<'a>(ui: &mut Ui, look: Look, enabled: bool, atoms: impl IntoAtoms<'a>) -> Response {
@@ -42,7 +44,7 @@ fn sized_button<'a>(ui: &mut Ui, look: Look, enabled: bool, size: Vec2, atoms: i
         atoms.map_texts(|t| RichText::new(t.text()).font(semibold(14.0)).into());
     }
     let button = Button::new(atoms).min_size(size);
-    let (fill, ink) = (p.accent, p.on_accent);
+    let (fill, ink) = if look == Look::Danger { (p.red, p.bg) } else { (p.accent, p.on_accent) };
     ui.scope(|ui| {
         ui.spacing_mut().button_padding.y = 4.0;
         if look == Look::Plain || !enabled {

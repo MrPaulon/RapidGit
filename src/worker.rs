@@ -41,6 +41,7 @@ pub enum Job {
     DeleteBranch { name: String, force: bool },
     Stash,
     StashPop,
+    AbortMerge,
     Ignore(String),
 }
 
@@ -58,6 +59,7 @@ pub enum JobKind {
     DeleteBranch,
     Stash,
     StashPop,
+    AbortMerge,
     Ignore,
 }
 
@@ -80,6 +82,7 @@ impl JobKind {
             JobKind::DeleteBranch => "Suppression de branche",
             JobKind::Stash => "Mise de côté",
             JobKind::StashPop => "Réapplication",
+            JobKind::AbortMerge => "Abandon de la fusion",
             JobKind::Ignore => "Ajout au .gitignore",
         }
     }
@@ -98,6 +101,7 @@ impl JobKind {
             JobKind::DeleteBranch => "Branche supprimée",
             JobKind::Stash => "Changements mis de côté",
             JobKind::StashPop => "Changements réappliqués",
+            JobKind::AbortMerge => "Fusion abandonnée",
             JobKind::Ignore => "Ajouté au .gitignore",
         })
     }
@@ -118,6 +122,7 @@ impl Job {
             Job::DeleteBranch { .. } => JobKind::DeleteBranch,
             Job::Stash => JobKind::Stash,
             Job::StashPop => JobKind::StashPop,
+            Job::AbortMerge => JobKind::AbortMerge,
             Job::Ignore(_) => JobKind::Ignore,
         }
     }
@@ -338,6 +343,7 @@ impl Worker {
                     Job::DeleteBranch { name, force } => repo.delete_branch(&name, force),
                     Job::Stash => repo.stash(),
                     Job::StashPop => repo.stash_pop(),
+                    Job::AbortMerge => repo.abort_merge(),
                     Job::Ignore(pattern) => repo.ignore(&pattern),
                 },
             };

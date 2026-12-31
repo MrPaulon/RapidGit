@@ -1,6 +1,6 @@
 //! Fenêtres de confirmation : rien de destructeur sans un second clic.
 
-use eframe::egui::{self, Id, Key, Modal, RichText, ScrollArea, TextEdit};
+use eframe::egui::{self, Align, Frame, Id, Key, Layout, Margin, Modal, RichText, ScrollArea, TextEdit, Ui, vec2};
 
 use super::theme::palette;
 use super::widgets::{Look, button};
@@ -12,6 +12,7 @@ pub enum Dialog {
     NewBranch { name: String, focus: bool },
     DeleteBranch { name: String, force: bool },
     ForcePush,
+    AbortMerge,
 }
 
 impl RapidGit {
@@ -19,9 +20,13 @@ impl RapidGit {
         let Some(dialog) = &mut self.dialog else { return };
         let mut close = false;
         let branch = self.open.as_ref().and_then(|o| o.status.branch.clone()).unwrap_or_default();
-        let response = Modal::new(Id::unique("dialogue")).show(ctx, |ui| {
+        let conflicts = self.open.as_ref().map_or(0, |o| {
+            o.status.entries.iter().filter(|e| e.change == Change::Conflicted).count()
+        });
+        let frame = Frame::popup(&ctx.global_style()).inner_margin(24.0).corner_radius(10.0);
+        let response = Modal::new(Id::unique("dialogue")).frame(frame).show(ctx, |ui| {
             let p = palette(ui);
-            ui.set_width(440.0);
+            ui.set_width(412.0);
             match dialog {
                 Dialog::Discard(entries) => {
                     let n = entries.len();
@@ -44,37 +49,34 @@ impl RapidGit {
                         });
                     }
                     ui.label(RichText::new("C'est définitif : git ne garde aucune copie.").color(p.dim));
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if button(ui, Look::Primary, true, "Annuler les changements").clicked() {
+                    match choices(ui, Look::Danger, true, "Annuler les changements", "Garder") {
+                        Choice::Confirm => {
                             actions.push(Action::Discard(std::mem::take(entries)));
                             close = true;
                         }
-                        if ui.button("Garder").clicked() {
-                            close = true;
-                        }
-                    });
+                        Choice::Cancel => close = true,
+                        Choice::Wait => {}
+                    }
                 }
                 Dialog::NewBranch { name, focus } => {
                     ui.heading("Nouvelle branche");
                     ui.label(RichText::new(format!("Elle part de {branch}, et tes changements te suivent.")).color(p.dim));
                     ui.add_space(6.0);
-                    let field = ui.add(TextEdit::singleline(name).hint_text("nom-de-la-branche").desired_width(f32::INFINITY));
+                    let field = ui.add(TextEdit::singleline(name).hint_text("nom-de-la-branche").margin(Margin::symmetric(10, 7)).desired_width(f32::INFINITY));
                     if std::mem::take(focus) {
                         field.request_focus();
                     }
                     let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let ok = !name.trim().is_empty();
-                        if (button(ui, Look::Primary, ok, "Créer et y passer").clicked() || enter) && ok {
-                            actions.push(Action::CreateBranch(name.trim().to_owned()));
-                            close = true;
+                    let ok = !name.trim().is_empty();
+                    match choices(ui, Look::Primary, ok, "Créer et y passer", "Annuler") {
+                        Choice::Cancel => close = true,
+                        choice => {
+                            if choice == Choice::Confirm || (enter && ok) {
+                                actions.push(Action::CreateBranch(name.trim().to_owned()));
+                                close = true;
+                            }
                         }
-                        if ui.button("Annuler").clicked() {
-                            close = true;
-                        }
-                    });
+                    }
                 }
                 Dialog::DeleteBranch { name, force } => {
                     ui.heading(format!("Supprimer {name} ?"));
@@ -87,17 +89,15 @@ impl RapidGit {
                     } else {
                         ui.label("La branche locale est supprimée. La branche distante, si elle existe, n'est pas touchée.");
                     }
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let label = if *force { "Supprimer quand même" } else { "Supprimer" };
-                        if button(ui, Look::Primary, true, label).clicked() {
+                    let label = if *force { "Supprimer quand même" } else { "Supprimer" };
+                    match choices(ui, Look::Danger, true, label, "Garder") {
+                        Choice::Confirm => {
                             actions.push(Action::DeleteBranch { name: name.clone(), force: *force });
                             close = true;
                         }
-                        if ui.button("Garder").clicked() {
-                            close = true;
-                        }
-                    });
+                        Choice::Cancel => close = true,
+                        Choice::Wait => {}
+                    }
                 }
                 Dialog::ForcePush => {
                     ui.heading("Push forcé ?");
@@ -109,16 +109,32 @@ impl RapidGit {
                         RichText::new("Par sécurité, le push est refusé si la branche distante contient des commits que tu n'as jamais intégrés.")
                             .color(p.dim),
                     );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if button(ui, Look::Primary, true, "Forcer le push").clicked() {
+                    match choices(ui, Look::Danger, true, "Forcer le push", "Annuler") {
+                        Choice::Confirm => {
                             actions.push(Action::Push { force: true });
                             close = true;
                         }
-                        if ui.button("Annuler").clicked() {
+                        Choice::Cancel => close = true,
+                        Choice::Wait => {}
+                    }
+                }
+                Dialog::AbortMerge => {
+                    ui.heading("Abandonner la fusion ?");
+                    ui.add_space(6.0);
+                    ui.label(match conflicts {
+                        0 => "RapidGit revient à l'état d'avant la fusion. Les corrections déjà faites seront perdues.".to_owned(),
+                        1 => "RapidGit revient à l'état d'avant la fusion. Les corrections déjà faites dans le fichier en conflit seront perdues.".to_owned(),
+                        n => format!("RapidGit revient à l'état d'avant la fusion. Les corrections déjà faites dans les {n} fichiers en conflit seront perdues."),
+                    });
+                    ui.label(RichText::new("Tes commits ne sont pas touchés.").color(p.dim));
+                    match choices(ui, Look::Danger, true, "Abandonner la fusion", "Continuer la fusion") {
+                        Choice::Confirm => {
+                            actions.push(Action::AbortMerge);
                             close = true;
                         }
-                    });
+                        Choice::Cancel => close = true,
+                        Choice::Wait => {}
+                    }
                 }
             }
         });
@@ -126,4 +142,28 @@ impl RapidGit {
             self.dialog = None;
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Wait,
+    Confirm,
+    Cancel,
+}
+
+fn choices(ui: &mut Ui, look: Look, enabled: bool, confirm: &str, cancel: &str) -> Choice {
+    ui.add_space(12.0);
+    let size = vec2(ui.available_width(), 32.0);
+    let row = ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+        let confirmed = button(ui, look, enabled, confirm).clicked();
+        let cancelled = button(ui, Look::Plain, true, cancel).clicked();
+        if confirmed {
+            Choice::Confirm
+        } else if cancelled {
+            Choice::Cancel
+        } else {
+            Choice::Wait
+        }
+    });
+    row.inner
 }

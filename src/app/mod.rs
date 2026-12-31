@@ -46,6 +46,43 @@ enum Tab {
     History,
 }
 
+/// Groupes de fichiers pendant une fusion ou un conflit, dans l'ordre affiché.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    ToFix,
+    ToReview,
+    Merged,
+    Other,
+}
+
+impl Group {
+    fn of(entry: &Entry, merging: bool) -> Self {
+        match entry.change {
+            Change::Conflicted if entry.unresolved => Group::ToFix,
+            Change::Conflicted => Group::ToReview,
+            _ if merging && entry.staged => Group::Merged,
+            _ => Group::Other,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Group::ToFix => "À corriger",
+            Group::ToReview => "À vérifier",
+            Group::Merged => "Fusionnés sans conflit",
+            Group::Other => "Autres changements",
+        }
+    }
+}
+
+/// Une rangée de la liste des fichiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Title(Group, usize),
+    /// Indice dans `status.entries`.
+    File(usize),
+}
+
 /// Lignes écartées d'un fichier, et le diff sur lequel elles portent.
 struct Selection {
     diff: Diff,
@@ -84,6 +121,8 @@ struct Open {
     checked_count: usize,
     /// Indices des entrées qui passent le filtre.
     visible: Vec<usize>,
+    /// Les mêmes, avec les titres de groupe.
+    rows: Vec<Row>,
     filter: String,
     selected: Option<RepoPath>,
     diff: Option<(RepoPath, Diff)>,
@@ -119,6 +158,7 @@ impl Open {
             checked: Vec::new(),
             checked_count: 0,
             visible: Vec::new(),
+            rows: Vec::new(),
             filter: String::new(),
             selected: None,
             diff: None,
@@ -190,6 +230,18 @@ impl Open {
         self.visible = (0..self.status.entries.len())
             .filter(|&i| needle.is_empty() || self.status.entries[i].name.to_lowercase().contains(&needle))
             .collect();
+        let merging = self.status.operation == Operation::Merge;
+        self.rows.clear();
+        if !merging && self.status.entries.iter().all(|e| e.change != Change::Conflicted) {
+            self.rows.extend(self.visible.iter().map(|&i| Row::File(i)));
+            return;
+        }
+        let group = |i: usize| Group::of(&self.status.entries[i], merging);
+        self.visible.sort_by_key(|&i| group(i));
+        for files in self.visible.chunk_by(|&a, &b| group(a) == group(b)) {
+            self.rows.push(Row::Title(group(files[0]), files.len()));
+            self.rows.extend(files.iter().map(|&i| Row::File(i)));
+        }
     }
 
     /// `entries` est trié par chemin.
@@ -296,6 +348,7 @@ enum Action {
     LoadBranches,
     Stash,
     StashPop,
+    AbortMerge,
     Ignore(String),
     ShowRepos(bool),
     RefreshOverview,
@@ -685,7 +738,7 @@ impl RapidGit {
                 Operation::None => open.checked_count > 0 && has_message,
                 // Une fusion peut n'avoir rien changé de notre côté, et git
                 // fournit un message par défaut.
-                Operation::Merge => true,
+                Operation::Merge => open.status.unresolved() == 0,
                 Operation::Other => false,
             }
     }
@@ -724,7 +777,7 @@ impl RapidGit {
             if up != down {
                 match open.tab {
                     Tab::Changes if !open.visible.is_empty() => {
-                        let pos = open.selected_index().and_then(|i| open.visible.binary_search(&i).ok());
+                        let pos = open.selected_index().and_then(|i| open.visible.iter().position(|&v| v == i));
                         let next = step(pos, down, open.visible.len());
                         open.scroll_to_selected = true;
                         actions.push(Action::Select(open.status.entries[open.visible[next]].path.clone()));
@@ -824,6 +877,7 @@ impl RapidGit {
             }
             Action::Stash => self.start(Job::Stash),
             Action::StashPop => self.start(Job::StashPop),
+            Action::AbortMerge => self.start(Job::AbortMerge),
             Action::Ignore(pattern) => self.start(Job::Ignore(pattern)),
             Action::ShowRepos(on) => {
                 self.show_repos = on;
@@ -1158,5 +1212,60 @@ mod tests {
         assert_eq!(open(&app).status.branch.as_deref(), Some("autre"));
         assert!(!open(&app).amend);
         assert_eq!(draft(&app), "brouillon");
+    }
+
+    /// Fusion en conflit sur `b`, avec `c` fusionné sans conflit et `a` à part.
+    fn merging(dir: &Path) -> RapidGit {
+        let app = app(dir);
+        let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+        let commit = |message: &str| {
+            git(dir, &["add", "."]);
+            git(dir, &["commit", "-q", "-m", message]);
+        };
+        write("b", "0\n");
+        commit("départ");
+        git(dir, &["switch", "-q", "-c", "autre"]);
+        write("b", "1\n");
+        write("c", "1\n");
+        commit("autre");
+        git(dir, &["switch", "-q", "main"]);
+        write("b", "2\n");
+        commit("ici");
+        write("a", "1\n");
+        let merge = Command::new("git").current_dir(dir).args(["merge", "autre"]).output().unwrap();
+        assert!(!merge.status.success());
+        app
+    }
+
+    #[test]
+    fn une_fusion_groupe_les_fichiers_et_attend_les_corrections() {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = merging(t.path());
+        refresh(&mut app);
+        let rows = &open(&app).rows;
+        assert_eq!(
+            rows[..],
+            [
+                Row::Title(Group::ToFix, 1),
+                Row::File(1),
+                Row::Title(Group::Merged, 1),
+                Row::File(2),
+                Row::Title(Group::Other, 1),
+                Row::File(0),
+            ]
+        );
+        assert_eq!(open(&app).status.merge_source(), Some("autre"));
+        assert!(!app.can_commit());
+
+        std::fs::write(t.path().join("b"), "3\n").unwrap();
+        refresh(&mut app);
+        assert_eq!(open(&app).rows[0], Row::Title(Group::ToReview, 1));
+        assert!(app.can_commit());
+
+        app.apply(Action::AbortMerge);
+        wait(&mut app, |a| a.running.is_none() && !a.status_pending);
+        assert!(app.error.is_none());
+        assert_eq!(open(&app).rows, [Row::File(0)]);
+        assert_eq!(std::fs::read_to_string(t.path().join("b")).unwrap(), "2\n");
     }
 }

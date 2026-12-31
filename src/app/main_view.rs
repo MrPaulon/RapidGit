@@ -10,7 +10,7 @@ use super::widgets::{
     Look, centered_message, count, dots_menu, hover_name, icon_button, line_counts, low_button, path_job, search_field,
 };
 use super::{Action, RapidGit, Tab};
-use crate::git::Operation;
+use crate::git::{Change, Operation};
 
 const HEADER_MARGIN: Margin = Margin { left: 16, right: 10, top: 0, bottom: 0 };
 
@@ -108,6 +108,9 @@ impl RapidGit {
                     self.search.open = !self.search.open;
                     self.search.focus = self.search.open;
                     self.search.stale = true;
+                }
+                if entry.change == Change::Conflicted && low_button(ui, Look::Primary, "Ouvrir dans l'éditeur").clicked() {
+                    crate::system::open(&open.repo.root.join(entry.path.to_os()));
                 }
                 let stats = open.diff.as_ref().map(|(_, d)| d).filter(|d| d.message.is_none());
                 if let (Some(sel), Some(d)) = (partial, stats) {

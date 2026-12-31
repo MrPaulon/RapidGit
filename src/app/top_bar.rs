@@ -5,7 +5,7 @@ use eframe::egui::{
 };
 
 use super::dialogs::Dialog;
-use super::icons::{Icon, icon, logo};
+use super::icons::{Icon, icon, logo, paint_icon};
 use super::theme::{medium, palette, semibold};
 use super::widgets::{Look, button, dots_menu, picker, relative_time, repo_name};
 use super::{Action, RapidGit};
@@ -229,7 +229,7 @@ impl RapidGit {
 
     pub(super) fn banners(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = palette(ui);
-        let frame = |fill| Frame::new().fill(fill).inner_margin(Margin::symmetric(14, 10));
+        let frame = |fill| Frame::new().fill(fill).inner_margin(Margin::symmetric(14, 8));
         let persistent = self.open.as_ref().and_then(|o| o.status_error.clone());
         let text = self.error.as_ref().map(|(e, _)| e.message.clone()).or(persistent);
         if let Some(text) = text {
@@ -276,12 +276,33 @@ impl RapidGit {
         if self.show_repos {
             return;
         }
-        let operation = self.open.as_ref().map(|o| o.status.operation).unwrap_or_default();
-        let text = match operation {
-            Operation::None => return,
-            Operation::Merge => "Fusion en cours. Corrige les fichiers marqués « ! », puis committe. Pour abandonner : git merge --abort.",
-            Operation::Other => "Rebase ou cherry-pick en cours. Termine-le dans le terminal.",
+        let Some(status) = self.open.as_ref().map(|o| &o.status) else { return };
+        let title = match (status.operation, status.merge_source()) {
+            (Operation::None, _) => return,
+            (Operation::Merge, Some(name)) => format!("Fusion de {name} en cours."),
+            (Operation::Merge, None) => "Fusion en cours.".to_owned(),
+            (Operation::Other, _) => "Rebase ou cherry-pick en cours.".to_owned(),
         };
-        Panel::top("operation").frame(frame(p.hunk_bg)).show(ui, |ui| ui.colored_label(p.amber, text));
+        let merging = status.operation == Operation::Merge;
+        let detail = match status.unresolved() {
+            _ if !merging => "Termine-le dans le terminal.".to_owned(),
+            0 => "Tu peux la terminer.".to_owned(),
+            1 => "1 fichier reste à corriger dans ton éditeur.".to_owned(),
+            n => format!("{n} fichiers restent à corriger dans ton éditeur."),
+        };
+        let idle = self.running.is_none();
+        Panel::top("operation").frame(frame(p.hunk_bg)).show(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if merging && button(ui, Look::Plain, idle, "Abandonner la fusion…").clicked() {
+                    actions.push(Action::Dialog(Dialog::AbortMerge));
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let (mark, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                    paint_icon(ui.painter(), mark.center(), 18.0, Icon::Warning, p.amber);
+                    ui.label(RichText::new(title).font(semibold(14.0)));
+                    ui.add(egui::Label::new(RichText::new(detail).color(p.dim)).truncate());
+                });
+            });
+        });
     }
 }

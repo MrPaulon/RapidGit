@@ -14,6 +14,7 @@ pub enum Icon {
     Refresh,
     Search,
     Up,
+    Warning,
 }
 
 pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color: Color32) {
@@ -64,6 +65,11 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
         Icon::Up => {
             line(&[(8.0, 13.0), (8.0, 3.5)]);
             line(&[(4.5, 7.0), (8.0, 3.5), (11.5, 7.0)]);
+        }
+        Icon::Warning => {
+            line(&[(8.0, 2.5), (14.0, 13.0), (2.0, 13.0), (8.0, 2.5)]);
+            line(&[(8.0, 6.5), (8.0, 9.2)]);
+            painter.circle_filled(at(8.0, 11.2), 0.9 * k, color);
         }
     }
 }
