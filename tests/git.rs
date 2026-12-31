@@ -306,6 +306,32 @@ fn commit_de_lignes_choisies() {
 }
 
 #[test]
+fn commit_de_lignes_sans_saut_de_ligne_final() {
+    let cases: [(&str, &str, &[usize], &str); 4] = [
+        ("a", "a\nb", &[0], "a\na\nb"),
+        ("a", "a\nb", &[0, 1], "a\nb"),
+        ("a", "a\nb", &[2], "a\n"),
+        ("x\na", "x\nb\n", &[0], "x\na\nb\n"),
+    ];
+    for (old, new, skipped, expected) in cases {
+        let t = tempfile::tempdir().unwrap();
+        let repo = init(t.path());
+        fs::write(t.path().join("f"), old).unwrap();
+        commit_all(&repo, "base");
+        fs::write(t.path().join("f"), new).unwrap();
+        let st = repo.status(false).unwrap();
+        let f = pick(&st, &["f"]).remove(0);
+        let d = repo.diff(&f, false).unwrap();
+        let changes: Vec<usize> = d.hunk_changes(0).collect();
+        let excluded = skipped.iter().map(|&i| changes[i]).collect();
+        let patch = d.partial_patch(&excluded).unwrap();
+        repo.commit_ext(&[], &[Partial { entry: f, patch }], false, "partiel", "", st.operation, false).unwrap();
+        let out = Command::new("git").current_dir(t.path()).args(["show", "HEAD:f"]).output().unwrap();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{old:?} → {new:?} sans {skipped:?}");
+    }
+}
+
+#[test]
 fn modifier_le_dernier_commit() {
     let t = tempfile::tempdir().unwrap();
     let repo = init(t.path());

@@ -294,6 +294,19 @@ impl Diff {
                 let line = self.lines[i];
                 let text = self.raw_line(&line);
                 let keep = !excluded.contains(&i);
+                // Des ajouts suivent une dernière ligne sans saut de ligne : il faut lui en donner un.
+                if line.kind == Kind::Removed
+                    && !keep
+                    && let Some(note) = self.lines.get(i + 1).filter(|l| l.kind == Kind::Note)
+                    && self.addition_kept_after(i + 2, excluded)
+                {
+                    body.push_str(&format!("-{text}\n{}\n+{text}\n", self.raw_line(note)));
+                    old_count += 1;
+                    new_count += 1;
+                    last_kept = true;
+                    i += 2;
+                    continue;
+                }
                 // (marqueur, compte dans l'ancien, compte dans le nouveau)
                 let emitted = match line.kind {
                     Kind::Context => Some((' ', 1, 1)),
@@ -339,6 +352,12 @@ impl Diff {
             delta += new_count - old_count;
         }
         any.then(|| out.into_bytes())
+    }
+
+    fn addition_kept_after(&self, start: usize, excluded: &HashSet<usize>) -> bool {
+        (start..self.lines.len())
+            .take_while(|&i| self.lines[i].kind != Kind::Hunk)
+            .any(|i| self.lines[i].kind == Kind::Added && !excluded.contains(&i))
     }
 
     /// Texte d'une ligne avec son `\r` éventuel (fichiers CRLF).
