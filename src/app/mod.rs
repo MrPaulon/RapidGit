@@ -249,6 +249,13 @@ impl Open {
         self.recount();
     }
 
+    /// Quitte la modification du dernier commit et rend le brouillon d'avant.
+    fn stop_amend(&mut self, drafts: &mut HashMap<PathBuf, Draft>) {
+        if std::mem::take(&mut self.amend) {
+            drafts.insert(self.repo.root.clone(), self.amend_backup.take().unwrap_or_default());
+        }
+    }
+
     fn current_diff(&self) -> Option<&Diff> {
         match self.tab {
             Tab::Changes => self.diff.as_ref().filter(|(p, _)| Some(p) == self.selected.as_ref()).map(|(_, d)| d),
@@ -477,6 +484,9 @@ impl RapidGit {
                             Ok(status) => {
                                 open.status_error = None;
                                 open.set_status(status);
+                                if open.status.operation != Operation::None {
+                                    open.stop_amend(&mut self.drafts);
+                                }
                             }
                             Err(e) => open.status_error = Some(e.message),
                         }
@@ -799,14 +809,12 @@ impl RapidGit {
                 if open.amend == on {
                     return;
                 }
-                open.amend = on;
-                let root = open.repo.root.clone();
                 if on {
-                    open.amend_backup = Some(self.drafts.get(&root).cloned().unwrap_or_default());
+                    open.amend = true;
+                    open.amend_backup = Some(self.drafts.get(&open.repo.root).cloned().unwrap_or_default());
                     self.worker.last_message(self.session, &open.repo);
                 } else {
-                    let backup = open.amend_backup.take().unwrap_or_default();
-                    self.drafts.insert(root, backup);
+                    open.stop_amend(&mut self.drafts);
                 }
             }
             Action::Dialog(d) => self.dialog = Some(d),
@@ -957,5 +965,95 @@ impl eframe::App for RapidGit {
             self.apply(action);
         }
         self.save_drafts_if_needed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn app(dir: &Path) -> RapidGit {
+        git(dir, &["init", "-q", "-b", "main"]);
+        git(dir, &["config", "user.name", "Test"]);
+        git(dir, &["config", "user.email", "test@example.com"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
+        git(dir, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let ctx = egui::Context::default();
+        RapidGit {
+            worker: Worker::new(ctx.clone()),
+            ctx,
+            session: 0,
+            opening: false,
+            picking: false,
+            open: Some(Open::new(Repo::open(dir).unwrap(), None)),
+            recents: Vec::new(),
+            drafts: HashMap::new(),
+            drafts_changed: None,
+            running: None,
+            error: None,
+            notice: None,
+            status_pending: false,
+            last_status: Instant::now(),
+            last_fetch: Instant::now(),
+            had_focus: true,
+            title: String::new(),
+            settings: Settings::default(),
+            dark: true,
+            show_repos: false,
+            overview: HashMap::new(),
+            dialog: None,
+            pending_delete: None,
+            search: Search::default(),
+        }
+    }
+
+    fn wait(app: &mut RapidGit, done: impl Fn(&RapidGit) -> bool) {
+        let start = Instant::now();
+        while !done(app) {
+            assert!(start.elapsed() < Duration::from_secs(10), "délai dépassé");
+            app.handle_events();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn refresh(app: &mut RapidGit) {
+        app.refresh(false);
+        wait(app, |a| !a.status_pending);
+    }
+
+    fn open(app: &RapidGit) -> &Open {
+        app.open.as_ref().unwrap()
+    }
+
+    fn draft(app: &RapidGit) -> &str {
+        app.drafts.get(&open(app).repo.root).map_or("", |d| &d.summary)
+    }
+
+    /// Modification du dernier commit en cours, avec un brouillon mis de côté.
+    fn amending(dir: &Path) -> RapidGit {
+        let mut app = app(dir);
+        refresh(&mut app);
+        let root = open(&app).repo.root.clone();
+        app.drafts.insert(root, Draft { summary: "brouillon".into(), body: String::new() });
+        app.apply(Action::Amend(true));
+        wait(&mut app, |a| draft(a) == "base");
+        app
+    }
+
+    #[test]
+    fn une_fusion_met_fin_a_la_modification_du_dernier_commit() {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = amending(t.path());
+        std::fs::copy(t.path().join(".git/refs/heads/main"), t.path().join(".git/MERGE_HEAD")).unwrap();
+        refresh(&mut app);
+        assert_eq!(open(&app).status.operation, Operation::Merge);
+        assert!(!open(&app).amend);
+        assert_eq!(draft(&app), "brouillon");
     }
 }
