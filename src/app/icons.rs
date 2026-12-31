@@ -8,9 +8,11 @@ use super::theme::DARK;
 pub enum Icon {
     Branch,
     Chevron,
+    Close,
     Dots,
     Down,
     Refresh,
+    Search,
     Up,
 }
 
@@ -34,6 +36,10 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
             painter.add(CubicBezierShape::from_points_stroke(curve, false, Color32::TRANSPARENT, stroke));
         }
         Icon::Chevron => line(&[(4.5, 6.5), (8.0, 10.0), (11.5, 6.5)]),
+        Icon::Close => {
+            line(&[(4.5, 4.5), (11.5, 11.5)]);
+            line(&[(11.5, 4.5), (4.5, 11.5)]);
+        }
         Icon::Dots => {
             for x in [3.5, 8.0, 12.5] {
                 painter.circle_filled(at(x, 8.0), 1.2 * k, color);
@@ -50,6 +56,10 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
                 .collect();
             line(&arc);
             line(&[(13.0, 2.5), (13.0, 5.5), (10.0, 5.5)]);
+        }
+        Icon::Search => {
+            ring(7.0, 7.0, 4.0);
+            line(&[(10.0, 10.0), (13.5, 13.5)]);
         }
         Icon::Up => {
             line(&[(8.0, 13.0), (8.0, 3.5)]);

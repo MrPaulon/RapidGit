@@ -1,30 +1,34 @@
 //! Colonne de gauche : onglets, fichiers changés et zone de commit.
 
 use eframe::egui::{
-    self, Align, Align2, Button, FontId, Frame, Layout, Margin, Panel, RichText, ScrollArea, Sense, TextEdit, Ui, vec2,
+    self, Align, Align2, Button, Frame, Galley, Label, Layout, Margin, Panel, Rect, Response, RichText, Role, ScrollArea,
+    Sense, TextEdit, Ui, WidgetInfo, pos2, vec2,
 };
 
-use super::theme::palette;
-use super::widgets::{change_mark, dots_menu, file_label, hover_name};
+use super::theme::{medium, palette, semibold};
+use super::widgets::{
+    Check, Look, change_mark, checkbox, count, dots_menu, file_label, hover_name, search_field, wide_button,
+};
 use super::{Action, MANY_UNTRACKED, Open, ROW, RapidGit, Tab};
 use crate::git::{Entry, IgnoreKind, Operation, ignore_pattern};
 use crate::worker::JobKind;
+
+const FILTER_MARGIN: Margin = Margin { left: 14, right: 14, top: 12, bottom: 4 };
 
 impl RapidGit {
     pub(super) fn sidebar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let Some(open) = &self.open else { return };
         let tab = open.tab;
-        let n_changes = open.status.entries.len();
-        Panel::top("onglets").show_separator_line(true).frame(Frame::new().inner_margin(Margin::symmetric(12, 8))).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let changes = if n_changes > 0 { format!("Changements ({n_changes})") } else { "Changements".into() };
-                if ui.selectable_label(tab == Tab::Changes, changes).clicked() {
-                    actions.push(Action::Tab(Tab::Changes));
+        let changes = open.status.entries.len();
+        Panel::top("onglets").exact_size(42.0).frame(Frame::new()).show(ui, |ui| {
+            let (left, right) = ui.max_rect().split_left_right_at_fraction(0.5);
+            for (rect, target, text, n) in
+                [(left, Tab::Changes, "Changements", changes), (right, Tab::History, "Historique", 0)]
+            {
+                if tab_button(ui, rect, text, n, tab == target).clicked() {
+                    actions.push(Action::Tab(target));
                 }
-                if ui.selectable_label(tab == Tab::History, "Historique").clicked() {
-                    actions.push(Action::Tab(Tab::History));
-                }
-            });
+            }
         });
         match tab {
             Tab::Changes => self.changes_list(ui, actions),
@@ -40,33 +44,22 @@ impl RapidGit {
         let draft = self.drafts.entry(open.repo.root.clone()).or_default();
         let p = palette(ui);
 
-        Panel::bottom("commit").frame(Frame::new().fill(p.panel).inner_margin(Margin::same(12))).show(ui, |ui| {
+        Panel::bottom("commit").frame(Frame::new().fill(p.panel).inner_margin(Margin::same(14))).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
             let merge = open.status.operation == Operation::Merge;
-            let can_amend = !open.status.unborn && open.status.operation == Operation::None;
-            let mut amend = open.amend;
-            if ui
-                .add_enabled(can_amend && !committing, egui::Checkbox::new(&mut amend, "Modifier le dernier commit"))
-                .on_hover_text("git commit --amend : remplace le dernier commit par celui-ci")
-                .changed()
-            {
-                actions.push(Action::Amend(amend));
-            }
-            if open.amend && open.status.ahead_behind.is_some_and(|(ahead, _)| ahead == 0) {
-                ui.colored_label(p.amber, "Ce commit est déjà poussé : il faudra ensuite un push forcé.");
-            }
             ui.add_enabled_ui(!committing, |ui| {
                 let hint = if merge { "Résumé (facultatif pour une fusion)" } else { "Résumé du commit" };
                 let summary = ui.add(
                     TextEdit::singleline(&mut draft.summary)
                         .hint_text(hint)
-                        .margin(vec2(8.0, 6.0))
+                        .margin(Margin::symmetric(10, 7))
                         .desired_width(f32::INFINITY),
                 );
                 let body = ScrollArea::vertical().id_salt("corps").max_height(120.0).show(ui, |ui| {
                     ui.add(
                         TextEdit::multiline(&mut draft.body)
                             .hint_text("Description")
-                            .margin(vec2(8.0, 6.0))
+                            .margin(Margin::symmetric(10, 8))
                             .desired_rows(3)
                             .desired_width(f32::INFINITY),
                     )
@@ -75,64 +68,68 @@ impl RapidGit {
                     self.drafts_changed = Some(std::time::Instant::now());
                 }
             });
-            let n = open.checked_count;
-            let partial = open.partial.values().filter(|s| !s.excluded.is_empty()).count();
-            let label = if committing {
-                "Commit en cours…".to_owned()
-            } else {
-                let files = if n > 1 { "fichiers" } else { "fichier" };
-                let branch = open.status.branch.as_deref().unwrap_or("HEAD détachée");
-                let part = if partial > 0 { format!(" (dont {partial} en partie)") } else { String::new() };
-                match open.status.operation {
-                    Operation::Merge => format!("Terminer la fusion sur {branch}"),
-                    _ if open.amend && n == 0 => "Modifier le message du dernier commit".to_owned(),
-                    _ if open.amend => format!("Modifier le dernier commit avec {n} {files}{part}"),
-                    _ => format!("Committer {n} {files}{part} sur {branch}"),
+            if !merge {
+                let can_amend = !open.status.unborn && open.status.operation == Operation::None;
+                ui.add_enabled_ui(can_amend && !committing, |ui| {
+                    ui.horizontal(|ui| {
+                        let label = "Modifier le dernier commit";
+                        let check = if open.amend { Check::On } else { Check::Off };
+                        let hit = checkbox(ui, check, label)
+                            | ui.add(Label::new(RichText::new(label).size(13.0)).selectable(false).sense(Sense::click()));
+                        if hit.on_hover_text("git commit --amend : remplace le dernier commit par celui-ci").clicked() {
+                            actions.push(Action::Amend(!open.amend));
+                        }
+                    });
+                });
+                if open.amend && open.status.ahead_behind.is_some_and(|(ahead, _)| ahead == 0) {
+                    ui.colored_label(p.amber, "Ce commit est déjà poussé : il faudra ensuite un push forcé.");
                 }
+            }
+            let n = open.checked_count;
+            let label = match open.status.operation {
+                _ if committing => "Commit en cours…".to_owned(),
+                Operation::Merge => "Terminer la fusion".to_owned(),
+                _ if open.amend && n == 0 => "Modifier le message".to_owned(),
+                _ if open.amend => "Modifier le dernier commit".to_owned(),
+                _ => format!("Committer {}", count(n, "fichier")),
             };
-            let text = RichText::new(label).strong().color(if can_commit { p.on_accent } else { p.dim });
-            let button = Button::new(text)
-                .truncate()
-                .fill(if can_commit { p.accent } else { p.hover })
-                .min_size(vec2(ui.available_width(), 34.0));
-            if ui.add_enabled(can_commit, button).on_hover_text("Ctrl+Entrée (⌘+Entrée sur Mac)").clicked() {
+            if wide_button(ui, Look::Primary, can_commit, &label).clicked() {
                 actions.push(Action::Commit);
             }
+            let hint = commit_hint(open, can_commit, draft.summary.trim().is_empty());
+            ui.label(RichText::new(hint).small().color(p.dim));
         });
 
-        // Filtre et « tout cocher »
-        Panel::top("filtre").show_separator_line(false).frame(Frame::new().inner_margin(Margin::same(12))).show(ui, |ui| {
-            let filter = TextEdit::singleline(&mut open.filter)
-                .hint_text("Filtrer les fichiers")
-                .margin(vec2(8.0, 5.0))
-                .desired_width(f32::INFINITY);
-            if ui.add(filter).changed() {
+        Panel::top("filtre").show_separator_line(false).frame(Frame::new().inner_margin(FILTER_MARGIN)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            if ui.add(search_field(&mut open.filter, "Filtrer les fichiers", p)).changed() {
                 open.refilter();
             }
             let shown = open.visible.len();
             let on = open.visible.iter().filter(|&&i| open.checked[i]).count();
             let any_partial = open.visible.iter().any(|&i| open.checked[i] && open.is_partial(&open.status.entries[i].path));
-            let mut all = shown > 0 && on == shown;
+            let check = if any_partial { Check::Part } else { Check::of(on, shown) };
             let label = match shown {
                 0 => "Aucun changement".to_owned(),
-                1 => "1 fichier changé".to_owned(),
-                n => format!("{n} fichiers changés"),
+                _ => format!("{} sur {shown} inclus", count(on, "fichier")),
             };
             ui.horizontal(|ui| {
-                let toggle = egui::Checkbox::new(&mut all, RichText::new(label).color(p.dim))
-                    .indeterminate((on > 0 && on < shown) || any_partial);
-                if ui.add_enabled(shown > 0 && !committing, toggle).changed() {
-                    for &i in &open.visible.clone() {
-                        open.set_checked(i, all);
+                ui.set_min_height(32.0);
+                ui.add_enabled_ui(shown > 0 && !committing, |ui| {
+                    if checkbox(ui, check, "Tout inclure").on_hover_text("Tout inclure ou tout exclure").clicked() {
+                        for &i in &open.visible.clone() {
+                            open.set_checked(i, check != Check::On);
+                        }
+                        open.recount();
                     }
-                    open.recount();
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can = idle && open.checked_count > 0 && open.status.operation != Operation::Other;
-                    ui.add_enabled_ui(can, |ui| {
-                        dots_menu(ui, "Actions sur les fichiers cochés", |ui| {
-                            let n = open.checked_count;
-                            if ui.button(format!("Annuler les changements des {n} fichiers cochés…")).clicked() {
+                });
+                ui.label(RichText::new(label).size(13.0).color(p.dim));
+                let can = idle && open.checked_count > 0 && open.status.operation != Operation::Other;
+                if can {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        dots_menu(ui, "Actions sur les fichiers inclus", |ui| {
+                            let text = format!("Annuler les changements de {}…", count(open.checked_count, "fichier"));
+                            if ui.button(text).clicked() {
                                 let checked: Vec<Entry> = open
                                     .status
                                     .entries
@@ -146,7 +143,7 @@ impl RapidGit {
                             }
                         });
                     });
-                });
+                }
             });
             if open.status.untracked > MANY_UNTRACKED {
                 ui.colored_label(
@@ -159,8 +156,6 @@ impl RapidGit {
             }
         });
 
-        // Cases à cocher lisibles même décochées sur la ligne choisie.
-        ui.visuals_mut().widgets.inactive.bg_stroke.color = p.dim;
         let selected = open.selected_index();
         let mut toggled: Option<(usize, bool)> = None;
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -184,24 +179,30 @@ impl RapidGit {
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt(i)
-                        .max_rect(rect.shrink2(vec2(12.0, 0.0)))
+                        .max_rect(rect.shrink2(vec2(14.0, 0.0)))
                         .layout(Layout::left_to_right(Align::Center)),
                 );
-                let mut on = open.checked[i];
-                let partial = on && open.is_partial(&entry.path);
-                let checkbox = egui::Checkbox::without_text(&mut on).indeterminate(partial);
-                let r = child.add_enabled(!committing, checkbox);
-                if partial {
-                    r.clone().on_hover_text("Seules certaines lignes seront committées");
-                }
-                if r.changed() {
-                    toggled = Some((i, if partial { true } else { on }));
-                }
-                let (letter, color, meaning) = change_mark(entry.change, p);
-                let (mark, mark_response) = child.allocate_exact_size(vec2(14.0, ROW), Sense::hover());
-                child.painter().text(mark.center(), Align2::CENTER_CENTER, letter, FontId::monospace(13.0), color);
-                mark_response.on_hover_text(meaning);
-                file_label(&mut child, &entry.name, p);
+                child.spacing_mut().item_spacing.x = 10.0;
+                let partial = open.checked[i] && open.is_partial(&entry.path);
+                let check = if partial { Check::Part } else if open.checked[i] { Check::On } else { Check::Off };
+                child.add_enabled_ui(!committing, |ui| {
+                    let r = checkbox(ui, check, &format!("Inclure {}", entry.name));
+                    if r.clicked() {
+                        toggled = Some((i, check != Check::On));
+                    }
+                    if partial {
+                        r.on_hover_text("Seules certaines lignes seront committées");
+                    }
+                });
+                child.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (letter, color, meaning) = change_mark(entry.change, p);
+                    let (mark, mark_response) = ui.allocate_exact_size(vec2(12.0, ROW), Sense::hover());
+                    ui.painter().text(mark.center(), Align2::CENTER_CENTER, letter, semibold(12.0), color);
+                    mark_response.on_hover_text(meaning);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        file_label(ui, &entry.name, selected == Some(i), p);
+                    });
+                });
 
                 let response = response.on_hover_text_at_pointer(hover_name(entry));
                 if response.clicked() {
@@ -218,8 +219,54 @@ impl RapidGit {
     }
 }
 
+fn tab_button(ui: &mut Ui, rect: Rect, text: &str, n: usize, selected: bool) -> Response {
+    let p = palette(ui);
+    let response = ui.interact(rect, ui.scope_id().with(text), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, text));
+    let (font, color) = if selected { (semibold(14.0), p.text) } else { (medium(14.0), p.dim) };
+    let color = if response.hovered() { p.text } else { color };
+    let title = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    let badge = if n > 0 { n.to_string() } else { String::new() };
+    let badge = ui.painter().layout_no_wrap(badge, medium(12.0), p.dim);
+    let gap = if n > 0 { 8.0 } else { 0.0 };
+    let start = rect.center() - vec2(title.size().x + gap + badge.size().x, 0.0) / 2.0;
+    let place = |galley: &Galley, x: f32| pos2(x, rect.center().y - galley.size().y / 2.0);
+    let badge_x = start.x + title.size().x + gap;
+    ui.painter().galley(place(&title, start.x), title, color);
+    ui.painter().galley(place(&badge, badge_x), badge, color);
+    if selected || response.has_focus() {
+        ui.painter().rect_filled(rect.with_min_y(rect.bottom() - 2.0), 0.0, if selected { p.accent } else { p.dim });
+    }
+    response
+}
+
+/// Ce que fera le bouton de commit, ou ce qui manque pour l'activer.
+fn commit_hint(open: &Open, ready: bool, no_summary: bool) -> String {
+    let n = open.checked_count;
+    let amend_files = open.amend && n > 0;
+    if open.status.operation == Operation::Other {
+        return "Termine d'abord l'opération en cours dans le terminal.".into();
+    }
+    if !ready && open.status.operation == Operation::None {
+        if n == 0 && !open.amend {
+            return "Inclus au moins un fichier.".into();
+        }
+        if no_summary {
+            return "Écris un résumé pour committer.".into();
+        }
+    }
+    let branch = open.status.branch.as_deref().unwrap_or("HEAD détachée");
+    let files = if amend_files { format!(", avec {}", count(n, "fichier")) } else { String::new() };
+    let part = match open.partial.values().filter(|s| !s.excluded.is_empty()).count() {
+        0 => String::new(),
+        n => format!(", dont {} en partie", count(n, "fichier")),
+    };
+    let keys = if cfg!(target_os = "macos") { "⌘ Entrée" } else { "Ctrl + Entrée" };
+    format!("Sur {branch}{files}{part}. {keys}")
+}
+
 /// Menu contextuel d'un fichier changé.
-fn file_menu(ui: &mut Ui, open: &Open, entry: &Entry, idle: bool, actions: &mut Vec<Action>) {
+pub(super) fn file_menu(ui: &mut Ui, open: &Open, entry: &Entry, idle: bool, actions: &mut Vec<Action>) {
     let disk = open.repo.root.join(entry.path.to_os());
     let exists = disk.exists();
     if ui.add_enabled(exists, Button::new("Ouvrir")).clicked() {

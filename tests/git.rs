@@ -453,6 +453,9 @@ fn historique_et_contenu_d_un_commit() {
     let files: Vec<_> = diff.lines.iter().filter(|l| l.kind == Kind::File).map(|l| diff.full_text(l)).collect();
     assert_eq!(files, ["f.txt", "été.txt"]);
     assert_eq!((diff.added, diff.removed), (2, 1));
+    let counts: Vec<_> = diff.files.iter().map(|f| (f.line, f.added, f.removed)).collect();
+    assert_eq!(counts, [(0, 1, 1), (4, 1, 0)]);
+    assert_eq!(diff.heads, [0, 1, 4, 5]);
 }
 
 #[test]

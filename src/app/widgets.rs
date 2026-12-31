@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use eframe::egui::containers::menu::MenuButton;
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
-    self, Align, Atom, Button, Color32, FontId, Galley, IntoAtoms, Layout, Rect, Response, RichText, Role, Sense, Stroke,
-    TextStyle, Ui, WidgetInfo, vec2,
+    self, Align, Atom, Button, Color32, FontId, Galley, IntoAtoms, Layout, Margin, Painter, Pos2, Rect, Response, RichText,
+    Role, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, Vec2, WidgetInfo, vec2,
 };
 
 use super::icons::{Icon, icon};
@@ -22,14 +22,32 @@ pub enum Look {
 }
 
 pub fn button<'a>(ui: &mut Ui, look: Look, enabled: bool, atoms: impl IntoAtoms<'a>) -> Response {
+    sized_button(ui, look, enabled, vec2(0.0, 32.0), atoms)
+}
+
+/// Bouton plus bas, pour les en-têtes et les lignes de tableau.
+pub fn low_button<'a>(ui: &mut Ui, look: Look, atoms: impl IntoAtoms<'a>) -> Response {
+    sized_button(ui, look, true, vec2(0.0, 28.0), atoms)
+}
+
+pub fn wide_button(ui: &mut Ui, look: Look, enabled: bool, text: &str) -> Response {
+    let size = vec2(ui.available_width(), 36.0);
+    sized_button(ui, look, enabled, size, (Atom::grow(), text, Atom::grow()))
+}
+
+fn sized_button<'a>(ui: &mut Ui, look: Look, enabled: bool, size: Vec2, atoms: impl IntoAtoms<'a>) -> Response {
     let p = palette(ui);
-    let button = Button::new(atoms).min_size(vec2(0.0, 32.0));
-    if look == Look::Plain || !enabled {
-        return ui.add_enabled(enabled, button);
+    let mut atoms = atoms.into_atoms();
+    if look != Look::Plain {
+        atoms.map_texts(|t| RichText::new(t.text()).font(semibold(14.0)).into());
     }
+    let button = Button::new(atoms).min_size(size);
     let (fill, ink) = (p.accent, p.on_accent);
     ui.scope(|ui| {
-        ui.style_mut().text_styles.insert(TextStyle::Button, semibold(14.0));
+        ui.spacing_mut().button_padding.y = 4.0;
+        if look == Look::Plain || !enabled {
+            return ui.add_enabled(enabled, button);
+        }
         let w = &mut ui.visuals_mut().widgets;
         for (state, fill) in [
             (&mut w.inactive, fill),
@@ -44,6 +62,118 @@ pub fn button<'a>(ui: &mut Ui, look: Look, enabled: bool, atoms: impl IntoAtoms<
         ui.add(button)
     })
     .inner
+}
+
+pub fn icon_button(ui: &mut Ui, kind: Icon, enabled: bool, label: &str) -> Response {
+    let dim = palette(ui).dim;
+    let button = Button::new(icon(kind, 16.0, Some(dim))).frame_when_inactive(false).min_size(vec2(32.0, 32.0));
+    let response = ui.add_enabled(enabled, button);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
+    response.on_hover_text(label)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    Off,
+    Part,
+    On,
+}
+
+impl Check {
+    pub fn of(on: usize, total: usize) -> Check {
+        match on {
+            0 => Check::Off,
+            _ if on == total => Check::On,
+            _ => Check::Part,
+        }
+    }
+}
+
+pub fn paint_check(painter: &Painter, center: Pos2, check: Check, hovered: bool, p: &Palette) {
+    let rect = Rect::from_center_size(center, vec2(16.0, 16.0));
+    if check == Check::Off {
+        let color = if hovered { p.text } else { p.edge };
+        painter.rect_stroke(rect, 4.0, Stroke::new(1.0, color), StrokeKind::Inside);
+        return;
+    }
+    painter.rect_filled(rect, 4.0, p.accent);
+    let points: &[(f32, f32)] = match check {
+        Check::Part => &[(-2.7, 0.0), (2.7, 0.0)],
+        _ => &[(-3.0, 0.2), (-1.0, 2.3), (3.0, -1.9)],
+    };
+    let points = points.iter().map(|&(x, y)| center + vec2(x, y)).collect();
+    painter.add(Shape::line(points, Stroke::new(1.8, p.on_accent)));
+}
+
+pub fn checkbox(ui: &mut Ui, check: Check, label: &str) -> Response {
+    let p = palette(ui);
+    let (rect, place) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+    let response = ui.interact(rect.expand(5.0), place.id.with("case"), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), check != Check::Off, label));
+    paint_check(ui.painter(), rect.center(), check, response.hovered(), p);
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect.expand(2.0), 5.0, Stroke::new(1.5, p.accent), StrokeKind::Outside);
+    }
+    response
+}
+
+/// Champ d'une ligne avec une loupe.
+pub fn search_field<'t>(text: &'t mut String, hint: &'static str, p: &Palette) -> TextEdit<'t> {
+    TextEdit::singleline(text)
+        .prefix(icon(Icon::Search, 16.0, Some(p.dim)))
+        .hint_text(hint)
+        .margin(Margin::symmetric(10, 7))
+        .desired_width(f32::INFINITY)
+}
+
+/// Liste défilante aux lignes de hauteurs différentes : `top` donne le haut de
+/// chacune, et seules celles à l'écran sont dessinées.
+pub fn uneven_rows(
+    ui: &mut Ui,
+    area: ScrollArea,
+    (min_width, len): (f32, usize),
+    top: impl Fn(usize) -> f32,
+    mut row: impl FnMut(&mut Ui, usize, Rect),
+) {
+    area.show_viewport(ui, |ui, view| {
+        let width = min_width.max(ui.available_width());
+        ui.set_min_size(vec2(width, top(len)));
+        let origin = ui.max_rect().min;
+        let (mut first, mut end) = (0, len);
+        while first < end {
+            let middle = (first + end) / 2;
+            if top(middle + 1) > view.top() { end = middle } else { first = middle + 1 }
+        }
+        for i in (first..len).take_while(|&i| top(i) < view.bottom()) {
+            let rect = Rect::from_min_max(origin + vec2(0.0, top(i)), origin + vec2(width, top(i + 1)));
+            row(ui, i, rect);
+        }
+    });
+}
+
+/// « 1 fichier », « 3 fichiers ».
+pub fn count(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n > 1 { "s" } else { "" })
+}
+
+/// Dossier et nom : `src/app/` et `mod.rs`.
+pub fn split_path(path: &str) -> (&str, &str) {
+    path.split_at(path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1))
+}
+
+/// Chemin en titre : le nom ressort, le dossier s'efface.
+pub fn path_job(path: &str, p: &Palette) -> LayoutJob {
+    let (dir, name) = split_path(path);
+    let mut job = LayoutJob::default();
+    job.append(dir, 0.0, egui::TextFormat::simple(FontId::proportional(14.0), p.dim));
+    job.append(name, 0.0, egui::TextFormat::simple(semibold(14.0), p.text));
+    job
+}
+
+pub fn line_counts(ui: &mut Ui, added: usize, removed: usize) {
+    let p = palette(ui);
+    ui.label(RichText::new(format!("+{added}")).monospace().color(p.green));
+    ui.label(RichText::new(format!("−{removed}")).monospace().color(p.red));
 }
 
 /// Texte sur une ligne, coupé au-delà de `width`.
@@ -100,24 +230,24 @@ pub fn centered_message(ui: &mut Ui, title: &str, detail: &str) {
 }
 
 /// Nom du fichier d'abord, dossier en retrait : c'est le nom qu'on cherche.
-pub fn file_label(ui: &mut Ui, path: &str, p: &Palette) {
-    let split = path.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
-    let (dir, name) = path.split_at(split);
-    let mut job = egui::text::LayoutJob::default();
-    let format = |size, color| egui::TextFormat { font_id: FontId::proportional(size), color, valign: Align::Center, ..Default::default() };
-    job.append(name, 0.0, format(14.0, p.text));
+pub fn file_label(ui: &mut Ui, path: &str, selected: bool, p: &Palette) {
+    let (dir, name) = split_path(path);
+    let mut job = LayoutJob::default();
+    let format = |font_id, color| egui::TextFormat { font_id, color, valign: Align::Center, ..Default::default() };
+    let font = if selected { semibold(14.0) } else { FontId::proportional(14.0) };
+    job.append(name, 0.0, format(font, p.text));
     if !dir.is_empty() {
-        job.append(dir.trim_end_matches('/'), 8.0, format(12.0, p.dim));
+        job.append(dir.trim_end_matches('/'), 8.0, format(FontId::proportional(12.0), p.dim));
     }
     ui.add(egui::Label::new(job).truncate().selectable(false).sense(Sense::empty()));
 }
 
 pub fn change_mark(change: Change, p: &Palette) -> (&'static str, Color32, &'static str) {
     match change {
-        Change::Added => ("+", p.green, "Nouveau"),
-        Change::Modified => ("~", p.amber, "Modifié"),
-        Change::Deleted => ("−", p.red, "Supprimé"),
-        Change::Renamed => ("→", p.amber, "Renommé"),
+        Change::Added => ("A", p.green, "Nouveau"),
+        Change::Modified => ("M", p.amber, "Modifié"),
+        Change::Deleted => ("S", p.red, "Supprimé"),
+        Change::Renamed => ("R", p.amber, "Renommé"),
         Change::Conflicted => ("!", p.red, "En conflit"),
     }
 }
@@ -131,6 +261,15 @@ pub fn hover_name(entry: &Entry) -> String {
 
 pub fn repo_name(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Le dossier personnel s'écrit `~`.
+pub fn short_path(path: &Path) -> String {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    match home.filter(|h| !h.is_empty()).and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) => Path::new("~").join(rest).display().to_string(),
+        None => path.display().to_string(),
+    }
 }
 
 pub fn ms(d: Duration) -> String {

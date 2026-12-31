@@ -3,14 +3,39 @@
 use std::collections::HashSet;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextStyle, Ui, Vec2,
-    pos2, vec2,
+    self, Align2, Color32, FontId, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextStyle, Ui, Vec2, pos2, vec2,
 };
 
-use super::theme::Palette;
+use super::theme::{Palette, semibold};
+use super::widgets::{Check, paint_check, split_path, uneven_rows};
 use crate::diff::{Diff, Kind, Line};
 
-pub const DIFF_ROW: f32 = 18.0;
+const LINE: f32 = 21.0;
+const HUNK: f32 = 28.0;
+const FILE: f32 = 40.0;
+const FILE_GAP: f32 = 16.0;
+const SELECT: f32 = 28.0;
+
+/// Haut de chaque ligne : les débuts de bloc et de fichier sont plus hauts.
+fn row_tops(diff: &Diff) -> impl Fn(usize) -> f32 {
+    let mut extra = 0.0;
+    let heads: Vec<(usize, f32)> = diff
+        .heads
+        .iter()
+        .map(|&i| {
+            extra += match diff.lines[i].kind {
+                Kind::File if i > 0 => FILE_GAP + FILE - LINE,
+                Kind::File => FILE - LINE,
+                _ => HUNK - LINE,
+            };
+            (i, extra)
+        })
+        .collect();
+    move |i| {
+        let before = heads.partition_point(|&(head, _)| head < i);
+        i as f32 * LINE + if before > 0 { heads[before - 1].1 } else { 0.0 }
+    }
+}
 
 pub struct DiffOptions<'a> {
     pub reset_scroll: bool,
@@ -71,6 +96,8 @@ fn boundary(text: &str, mut i: usize) -> usize {
 
 struct Style<'a> {
     font: FontId,
+    /// Longueur et couleur du dossier, dans un en-tête de fichier.
+    dir: (usize, Color32),
     base: Color32,
     emph_bg: Color32,
     search_bg: Color32,
@@ -79,7 +106,7 @@ struct Style<'a> {
 
 /// Une ligne découpée en morceaux : couleur de syntaxe, mot changé, recherche.
 fn line_job(text: &str, line: &Line, search: &str, s: &Style) -> egui::text::LayoutJob {
-    let mut cuts = vec![0, text.len()];
+    let mut cuts = vec![0, s.dir.0, text.len()];
     for t in s.tokens {
         cuts.extend([t.start as usize, t.end as usize]);
     }
@@ -98,7 +125,10 @@ fn line_job(text: &str, line: &Line, search: &str, s: &Style) -> egui::text::Lay
     let mut job = egui::text::LayoutJob::default();
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let color = s.tokens.iter().find(|t| (t.start as usize) <= a && a < t.end as usize).map_or(s.base, |t| {
+        let in_dir = a < s.dir.0;
+        let base = if in_dir { s.dir.1 } else { s.base };
+        let font_id = if in_dir { FontId::proportional(s.font.size) } else { s.font.clone() };
+        let color = s.tokens.iter().find(|t| (t.start as usize) <= a && a < t.end as usize).map_or(base, |t| {
             let [r, g, b] = t.rgb;
             Color32::from_rgb(r, g, b)
         });
@@ -112,7 +142,7 @@ fn line_job(text: &str, line: &Line, search: &str, s: &Style) -> egui::text::Lay
         job.append(
             &text[a..b],
             0.0,
-            egui::TextFormat { font_id: s.font.clone(), color, background, ..Default::default() },
+            egui::TextFormat { font_id, color, background, ..Default::default() },
         );
     }
     job
@@ -123,7 +153,7 @@ pub fn show_diff(ui: &mut Ui, diff: &Diff, opts: &DiffOptions, p: &Palette) -> O
     let font = TextStyle::Monospace.resolve(ui.style());
     let char_width = ui.painter().layout_no_wrap("0".repeat(50), font.clone(), p.text).size().x / 50.0;
     let digits = diff.lines.iter().rev().take(200).map(|l| l.old.max(l.new)).max().unwrap_or(0).max(999).ilog10() as f32 + 1.0;
-    let select_w = if opts.excluded.is_some() { 22.0 } else { 0.0 };
+    let select_w = if opts.excluded.is_some() { SELECT } else { 0.0 };
     let number_width = digits * char_width + 14.0;
     let gutter = select_w + number_width * 2.0;
     let text_x = gutter + 22.0;
@@ -134,116 +164,116 @@ pub fn show_diff(ui: &mut Ui, diff: &Diff, opts: &DiffOptions, p: &Palette) -> O
     if opts.reset_scroll {
         area = area.scroll_offset(Vec2::ZERO);
     }
+    let top = row_tops(diff);
     if let Some(row) = opts.scroll_to {
-        area = area.vertical_scroll_offset((row as f32 * DIFF_ROW - ui.available_height() / 3.0).max(0.0));
+        area = area.vertical_scroll_offset((top(row) - ui.available_height() / 3.0).max(0.0));
     }
-    area.show_rows(ui, DIFF_ROW, diff.lines.len(), |ui, rows| {
+    uneven_rows(ui, area, (content_width, diff.lines.len()), top, |ui, idx, rect| {
         let clip = ui.clip_rect();
-        let left = ui.max_rect().left();
-        ui.set_min_width(content_width);
-        for idx in rows {
-            let line = &diff.lines[idx];
-            let (rect, response) =
-                ui.allocate_exact_size(vec2(content_width.max(ui.available_width()), DIFF_ROW), Sense::click());
-            let y = rect.center().y;
-            let excluded = opts.excluded.is_some_and(|e| e.contains(&idx));
-            let (mut bg, sign, color) = match line.kind {
-                Kind::Added => (p.add_bg, "+", p.green),
-                Kind::Removed => (p.del_bg, "−", p.red),
-                Kind::Hunk => (p.hunk_bg, "", p.dim),
-                Kind::File => (p.panel, "", p.text),
-                Kind::Note | Kind::Context => (p.bg, "", p.dim),
-            };
-            if excluded {
-                bg = p.bg;
-            }
-            let row = Rect::from_x_y_ranges(clip.x_range(), rect.y_range());
-            ui.painter().rect_filled(row, 0.0, bg);
-            if opts.current_match == Some(idx) {
-                ui.painter().rect_stroke(row.shrink(0.5), 0.0, Stroke::new(1.0, p.accent), StrokeKind::Inside);
-            }
-
-            let (text, cut) = diff.line_text(line);
-            let base = match line.kind {
-                _ if excluded => p.dim,
-                Kind::Hunk | Kind::Note => p.dim,
-                _ => p.text,
-            };
-            let (emph_bg, tokens) = match line.kind {
-                Kind::Added if !excluded => (p.add_emph, diff.tokens(idx)),
-                Kind::Removed if !excluded => (p.del_emph, diff.tokens(idx)),
-                Kind::Context => (Color32::TRANSPARENT, diff.tokens(idx)),
-                _ => (Color32::TRANSPARENT, &[][..]),
-            };
-            let font_line = if line.kind == Kind::File { FontId::proportional(14.0) } else { font.clone() };
-            let style = Style { font: font_line, base, emph_bg, search_bg: p.search, tokens };
-            let job = line_job(text, line, opts.search, &style);
-            let galley = ui.painter().layout_job(job);
-            let x = if line.kind == Kind::File { left + 12.0 } else { left + text_x };
-            let text_clip = if line.kind == Kind::File { clip } else { clip.with_min_x(clip.left() + gutter + 20.0) };
-            let width = galley.size().x;
-            ui.painter().with_clip_rect(text_clip).galley(pos2(x, y - galley.size().y / 2.0), galley, base);
-            if cut {
-                ui.painter().text(pos2(x + width, y), Align2::LEFT_CENTER, " … ligne coupée", font.clone(), p.amber);
-            }
-            if line.kind == Kind::File {
-                ui.painter().hline(clip.x_range(), rect.top() + 0.5, Stroke::new(1.0, p.line));
-                continue;
-            }
-            // La marge des numéros reste en place pendant le défilement horizontal.
-            for (n, right) in [(line.old, select_w + number_width), (line.new, gutter)] {
-                if n > 0 {
-                    ui.painter().text(pos2(clip.left() + right - 6.0, y), Align2::RIGHT_CENTER, n, font.clone(), p.dim);
-                }
-            }
-            if !sign.is_empty() {
-                ui.painter().text(pos2(clip.left() + gutter + 12.0, y), Align2::CENTER_CENTER, sign, font.clone(), color);
-            }
-
-            if let Some(ex) = opts.excluded {
-                let state = match line.kind {
-                    Kind::Added | Kind::Removed => Some(if excluded { 0 } else { 2 }),
-                    Kind::Hunk => {
-                        let (mut on, mut total) = (0, 0);
-                        for i in diff.hunk_changes(idx) {
-                            total += 1;
-                            on += usize::from(!ex.contains(&i));
-                        }
-                        (total > 0).then_some(if on == 0 { 0 } else if on == total { 2 } else { 1 })
-                    }
-                    _ => None,
-                };
-                if let Some(state) = state {
-                    let bx = Rect::from_center_size(pos2(clip.left() + 11.0, y), vec2(12.0, 12.0));
-                    let hit = ui.interact(bx.expand(3.0), ui.scope_id().with(("ligne", idx)), Sense::click());
-                    let stroke = Stroke::new(1.0, if hit.hovered() { p.text } else { p.dim });
-                    match state {
-                        2 => {
-                            ui.painter().rect_filled(bx, CornerRadius::same(3), p.accent);
-                            ui.painter().text(bx.center(), Align2::CENTER_CENTER, "✔", FontId::proportional(10.0), p.on_accent);
-                        }
-                        1 => {
-                            ui.painter().rect_stroke(bx, CornerRadius::same(3), stroke, StrokeKind::Inside);
-                            ui.painter().rect_filled(bx.shrink(3.0), CornerRadius::same(1), p.accent);
-                        }
-                        _ => {
-                            ui.painter().rect_stroke(bx, CornerRadius::same(3), stroke, StrokeKind::Inside);
-                        }
-                    }
-                    let tip = if line.kind == Kind::Hunk { "Inclure ou exclure ce bloc du commit" } else { "Inclure ou exclure cette ligne du commit" };
-                    if hit.on_hover_text(tip).clicked() {
-                        clicked = Some(if line.kind == Kind::Hunk { DiffClick::Hunk(idx) } else { DiffClick::Line(idx) });
-                    }
-                }
-            }
-
-            response.context_menu(|ui| {
-                if ui.button("Copier la ligne").clicked() {
-                    ui.ctx().copy_text(diff.full_text(line).to_owned());
-                    ui.close();
-                }
-            });
+        let left = rect.left();
+        let line = &diff.lines[idx];
+        let response = ui.interact(rect, ui.scope_id().with(("rangée", idx)), Sense::click());
+        let rect = if line.kind == Kind::File { rect.with_min_y(rect.bottom() - FILE) } else { rect };
+        let y = rect.center().y;
+        let excluded = opts.excluded.is_some_and(|e| e.contains(&idx));
+        let (mut bg, sign, color) = match line.kind {
+            Kind::Added => (p.add_bg, "+", p.green),
+            Kind::Removed => (p.del_bg, "−", p.red),
+            Kind::Hunk => (p.hunk_bg, "", p.dim),
+            Kind::File => (p.panel, "", p.text),
+            Kind::Note | Kind::Context => (p.bg, "", p.dim),
+        };
+        if excluded {
+            bg = p.bg;
         }
+        let row = Rect::from_x_y_ranges(clip.x_range(), rect.y_range());
+        ui.painter().rect_filled(row, 0.0, bg);
+        if opts.current_match == Some(idx) {
+            ui.painter().rect_stroke(row.shrink(0.5), 0.0, Stroke::new(1.0, p.accent), StrokeKind::Inside);
+        }
+
+        let (text, cut) = diff.line_text(line);
+        let base = match line.kind {
+            _ if excluded => p.dim,
+            Kind::Hunk | Kind::Note => p.dim,
+            _ => p.text,
+        };
+        let (emph_bg, tokens) = match line.kind {
+            Kind::Added if !excluded => (p.add_emph, diff.tokens(idx)),
+            Kind::Removed if !excluded => (p.del_emph, diff.tokens(idx)),
+            Kind::Context => (Color32::TRANSPARENT, diff.tokens(idx)),
+            _ => (Color32::TRANSPARENT, &[][..]),
+        };
+        let head = line.kind == Kind::File;
+        let dir = if head { split_path(text).0.len() } else { 0 };
+        let line_font = if head { semibold(14.0) } else { font.clone() };
+        let style = Style { font: line_font, dir: (dir, p.dim), base, emph_bg, search_bg: p.search, tokens };
+        let galley = ui.painter().layout_job(line_job(text, line, opts.search, &style));
+        let (x, from) = match line.kind {
+            Kind::File => (clip.left() + 16.0, 0.0),
+            Kind::Hunk => (clip.left() + select_w + 14.0, 0.0),
+            _ => (left + text_x, gutter + 20.0),
+        };
+        let width = galley.size().x;
+        let text_clip = clip.with_min_x(clip.left() + from);
+        ui.painter().with_clip_rect(text_clip).galley(pos2(x, y - galley.size().y / 2.0), galley, base);
+        if cut {
+            ui.painter().text(pos2(x + width, y), Align2::LEFT_CENTER, " … ligne coupée", font.clone(), p.amber);
+        }
+        if head {
+            for edge in [rect.top() + 0.5, rect.bottom() - 0.5] {
+                ui.painter().hline(clip.x_range(), edge, Stroke::new(1.0, p.line));
+            }
+            if let Some(file) = diff.files.iter().find(|f| f.line == idx) {
+                let mut x = x + width + 12.0;
+                for (sign, n, color) in [("+", file.added, p.green), ("−", file.removed, p.red)] {
+                    let at = pos2(x, y);
+                    x = ui.painter().text(at, Align2::LEFT_CENTER, format!("{sign}{n}"), font.clone(), color).right() + 10.0;
+                }
+            }
+            return;
+        }
+        // La marge des numéros reste en place pendant le défilement horizontal.
+        for (n, right) in [(line.old, select_w + number_width), (line.new, gutter)] {
+            if n > 0 {
+                ui.painter().text(pos2(clip.left() + right - 6.0, y), Align2::RIGHT_CENTER, n, font.clone(), p.dim);
+            }
+        }
+        if !sign.is_empty() {
+            ui.painter().text(pos2(clip.left() + gutter + 12.0, y), Align2::CENTER_CENTER, sign, font.clone(), color);
+        }
+
+        if let Some(ex) = opts.excluded {
+            let check = match line.kind {
+                Kind::Added | Kind::Removed => Some(if excluded { Check::Off } else { Check::On }),
+                Kind::Hunk => {
+                    let (mut on, mut total) = (0, 0);
+                    for i in diff.hunk_changes(idx) {
+                        total += 1;
+                        on += usize::from(!ex.contains(&i));
+                    }
+                    (total > 0).then_some(Check::of(on, total))
+                }
+                _ => None,
+            };
+            if let Some(check) = check {
+                let center = pos2(clip.left() + 18.0, y);
+                let zone = Rect::from_center_size(center, vec2(28.0, LINE));
+                let hit = ui.interact(zone, ui.scope_id().with(("ligne", idx)), Sense::click());
+                paint_check(ui.painter(), center, check, hit.hovered(), p);
+                let tip = if line.kind == Kind::Hunk { "Inclure ou exclure ce bloc du commit" } else { "Inclure ou exclure cette ligne du commit" };
+                if hit.on_hover_text(tip).clicked() {
+                    clicked = Some(if line.kind == Kind::Hunk { DiffClick::Hunk(idx) } else { DiffClick::Line(idx) });
+                }
+            }
+        }
+
+        response.context_menu(|ui| {
+            if ui.button("Copier la ligne").clicked() {
+                ui.ctx().copy_text(diff.full_text(line).to_owned());
+                ui.close();
+            }
+        });
     });
     clicked
 }

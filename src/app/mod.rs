@@ -29,7 +29,7 @@ use dialogs::Dialog;
 use theme::{apply_theme, palette};
 use widgets::repo_name;
 
-const ROW: f32 = 26.0;
+const ROW: f32 = 30.0;
 /// Sans surveillance des fichiers : relecture régulière.
 const MIN_POLL: Duration = Duration::from_secs(3);
 /// Avec surveillance : simple filet de sécurité.
@@ -302,6 +302,7 @@ enum Action {
     Amend(bool),
     Dialog(Dialog),
     ToggleLines(Vec<usize>),
+    IncludeWhole(RepoPath),
     SaveSettings,
 }
 
@@ -845,6 +846,14 @@ impl RapidGit {
                     open.toggle_lines(&lines);
                 }
             }
+            Action::IncludeWhole(path) => {
+                if let Some(open) = &mut self.open
+                    && let Some(i) = open.status.entries.iter().position(|e| e.path == path)
+                {
+                    open.set_checked(i, true);
+                    open.recount();
+                }
+            }
             Action::SaveSettings => {
                 config::save_settings(&self.settings);
                 self.request_diff(true);
@@ -912,14 +921,14 @@ impl RapidGit {
 
     fn footer(&self, ui: &mut Ui) {
         let p = palette(ui);
-        ui.horizontal(|ui| {
+        ui.horizontal_centered(|ui| {
             if let Some(n) = &self.notice {
                 ui.label(egui::RichText::new(n).small().color(p.green));
             }
             if let Some(open) = &self.open {
-                ui.label(egui::RichText::new(open.repo.root.display().to_string()).small().color(p.dim));
+                ui.label(egui::RichText::new(widgets::short_path(&open.repo.root)).small().color(p.dim));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let text = format!("statut {}   diff {}", widgets::ms(open.status_time), widgets::ms(open.diff_time));
+                    let text = format!("Statut {}, diff {}", widgets::ms(open.status_time), widgets::ms(open.diff_time));
                     ui.label(egui::RichText::new(text).small().color(p.dim)).on_hover_text("Temps réel des derniers appels");
                     if open.watcher.is_none() {
                         ui.label(egui::RichText::new("relecture périodique").small().color(p.dim))
@@ -970,9 +979,9 @@ impl eframe::App for RapidGit {
         self.banners(ui, &mut actions);
         let repos_view = self.open.is_none() || self.show_repos;
         if !repos_view {
-            Panel::bottom("pied").frame(bar(14, 4)).show(ui, |ui| self.footer(ui));
+            Panel::bottom("pied").exact_size(28.0).frame(bar(14, 0)).show(ui, |ui| self.footer(ui));
             Panel::left("changements")
-                .default_size(330.0)
+                .default_size(336.0)
                 .size_range(240.0..=600.0)
                 .resizable(true)
                 .frame(Frame::new().fill(p.panel))

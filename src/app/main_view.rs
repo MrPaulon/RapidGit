@@ -1,12 +1,18 @@
 //! Zone centrale : diff du fichier choisi, ou du commit choisi.
 
-use eframe::egui::{self, Align, Frame, Key, Layout, Margin, Panel, RichText, TextEdit, Ui};
+use eframe::egui::{Align, Frame, Key, Label, Layout, Margin, Panel, RichText, Ui};
 
 use super::diff_view::{DiffClick, DiffOptions, find_matches, show_diff};
-use super::theme::palette;
-use super::widgets::{centered_message, hover_name};
+use super::icons::Icon;
+use super::sidebar::file_menu;
+use super::theme::{medium, palette};
+use super::widgets::{
+    Look, centered_message, count, dots_menu, hover_name, icon_button, line_counts, low_button, path_job, search_field,
+};
 use super::{Action, RapidGit, Tab};
 use crate::git::Operation;
+
+const HEADER_MARGIN: Margin = Margin { left: 16, right: 10, top: 0, bottom: 0 };
 
 impl RapidGit {
     pub(super) fn main_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -39,12 +45,10 @@ impl RapidGit {
             return;
         }
         let p = palette(ui);
-        Panel::top("recherche").frame(Frame::new().fill(p.panel).inner_margin(Margin::symmetric(14, 6))).show(ui, |ui| {
+        Panel::top("recherche").frame(Frame::new().fill(p.panel).inner_margin(Margin::symmetric(10, 6))).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let field = ui.add(
-                    TextEdit::singleline(&mut self.search.text)
-                        .hint_text("Rechercher dans le diff")
-                        .desired_width(260.0),
+                    search_field(&mut self.search.text, "Rechercher dans le diff", p).desired_width(280.0),
                 );
                 if std::mem::take(&mut self.search.focus) {
                     field.request_focus();
@@ -64,14 +68,14 @@ impl RapidGit {
                     n => format!("{} / {n}", self.search.current + 1),
                 };
                 ui.label(RichText::new(count).color(p.dim));
-                if ui.add_enabled(n > 0, egui::Button::new("↑")).on_hover_text("Précédent (Maj+Entrée)").clicked() {
+                if icon_button(ui, Icon::Up, n > 0, "Précédent (Maj + Entrée)").clicked() {
                     self.search.step(false);
                 }
-                if ui.add_enabled(n > 0, egui::Button::new("↓")).on_hover_text("Suivant (Entrée)").clicked() {
+                if icon_button(ui, Icon::Down, n > 0, "Suivant (Entrée)").clicked() {
                     self.search.step(true);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("✕").on_hover_text("Fermer (Échap)").clicked() {
+                    if icon_button(ui, Icon::Close, true, "Fermer (Échap)").clicked() {
                         self.search.open = false;
                     }
                 });
@@ -96,30 +100,36 @@ impl RapidGit {
         let lines_ok = entry.supports_lines() && open.status.operation == Operation::None;
         let partial = open.partial.get(&entry.path).filter(|s| !s.excluded.is_empty());
 
-        Panel::top("titre-diff").frame(Frame::new().inner_margin(Margin::symmetric(14, 9))).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("🔍").on_hover_text("Rechercher (Ctrl+F)").clicked() {
-                        self.search.open = !self.search.open;
-                        self.search.focus = self.search.open;
-                        self.search.stale = true;
+        let idle = self.running.is_none();
+        Panel::top("titre-diff").exact_size(48.0).frame(Frame::new().inner_margin(HEADER_MARGIN)).show(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                dots_menu(ui, "Actions sur le fichier", |ui| file_menu(ui, open, &entry, idle, actions));
+                if icon_button(ui, Icon::Search, true, "Rechercher dans le diff").clicked() {
+                    self.search.open = !self.search.open;
+                    self.search.focus = self.search.open;
+                    self.search.stale = true;
+                }
+                let stats = open.diff.as_ref().map(|(_, d)| d).filter(|d| d.message.is_none());
+                if let (Some(sel), Some(d)) = (partial, stats) {
+                    if low_button(ui, Look::Plain, "Tout inclure").clicked() {
+                        actions.push(Action::IncludeWhole(entry.path.clone()));
                     }
-                    if let Some((_, d)) = &open.diff
-                        && d.message.is_none()
-                    {
-                        ui.label(RichText::new(format!("−{}", d.removed)).monospace().color(p.red));
-                        ui.label(RichText::new(format!("+{}", d.added)).monospace().color(p.green));
-                        if let Some(sel) = partial {
-                            let total = d.added + d.removed;
-                            let kept = total.saturating_sub(sel.excluded.len());
-                            ui.label(RichText::new(format!("{kept} lignes sur {total} choisies")).small().color(p.accent));
-                        } else if lines_ok {
-                            ui.label(RichText::new("Coche des lignes pour n'en committer qu'une partie").small().color(p.dim));
-                        }
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(hover_name(&entry)).strong()).truncate());
+                    let total = d.added + d.removed;
+                    let kept = total.saturating_sub(sel.excluded.len());
+                    let text = format!("{} sur {total} incluse{}", count(kept, "ligne"), if kept > 1 { "s" } else { "" });
+                    ui.label(RichText::new(text).font(medium(13.0)).color(p.accent));
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let numbers = if stats.is_some() { 100.0 } else { 0.0 };
+                    ui.scope(|ui| {
+                        ui.set_max_width((ui.available_width() - numbers).max(60.0));
+                        let title = Label::new(path_job(&entry.name, p)).truncate();
+                        ui.add(title).on_hover_text(hover_name(&entry));
                     });
+                    if let Some(d) = stats {
+                        line_counts(ui, d.added, d.removed);
+                    }
                 });
             });
         });

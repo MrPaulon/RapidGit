@@ -39,6 +39,14 @@ pub struct Token {
     pub rgb: [u8; 3],
 }
 
+/// Un fichier dans le diff d'un commit : sa ligne d'en-tête et son bilan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileHead {
+    pub line: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Diff {
     text: String,
@@ -48,6 +56,9 @@ pub struct Diff {
     /// Message affiché à la place du diff (binaire, trop gros, vide…).
     pub message: Option<String>,
     pub truncated: bool,
+    /// Positions dans `lines` des débuts de bloc et de fichier.
+    pub heads: Vec<usize>,
+    pub files: Vec<FileHead>,
     /// Plus longue ligne, en octets affichés (largeur de défilement).
     pub widest: usize,
     /// Fin des en-têtes (`diff --git`, `---`, `+++`) avant le premier bloc.
@@ -204,6 +215,7 @@ impl Diff {
         }
         if diff.lines.iter().all(|l| l.kind == Kind::File) {
             diff.lines.clear();
+            diff.heads.clear();
             diff.message = Some(if notes.is_empty() {
                 if multi { "Ce commit ne change aucun fichier.".to_owned() } else { "Aucune différence de contenu avec le dernier commit.".to_owned() }
             } else {
@@ -226,6 +238,17 @@ impl Diff {
             return;
         }
         self.widest = self.widest.max((end - start).min(MAX_LINE_BYTES));
+        let line = self.lines.len();
+        match (kind, self.files.last_mut()) {
+            (Kind::File, _) => {
+                self.heads.push(line);
+                self.files.push(FileHead { line, added: 0, removed: 0 });
+            }
+            (Kind::Hunk, _) => self.heads.push(line),
+            (Kind::Added, Some(file)) => file.added += 1,
+            (Kind::Removed, Some(file)) => file.removed += 1,
+            _ => {}
+        }
         self.lines.push(Line { kind, old, new, start: start as u32, end: end as u32, emph: (0, 0) });
     }
 
