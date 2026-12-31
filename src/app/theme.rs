@@ -1,6 +1,10 @@
 //! Couleurs et réglages visuels, en clair et en sombre.
 
-use eframe::egui::{self, Color32, CornerRadius, FontId, Stroke, TextStyle, Ui, vec2};
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Ui, vec2,
+};
 
 pub struct Palette {
     pub bg: Color32,
@@ -34,10 +38,10 @@ pub const DARK: Palette = Palette {
     panel: rgb(0x1c2125),
     line: rgb(0x2e353a),
     text: rgb(0xdfe4e6),
-    dim: rgb(0x8e999f),
+    dim: rgb(0x98a3a9),
     accent: rgb(0xf0a04b),
     on_accent: rgb(0x23160a),
-    select: rgb(0x343a3c),
+    select: rgb(0x2b3135),
     hover: rgb(0x262c30),
     field: rgb(0x121518),
     green: rgb(0x6cc58b),
@@ -56,7 +60,7 @@ pub const LIGHT: Palette = Palette {
     panel: rgb(0xf3f5f5),
     line: rgb(0xd6dcde),
     text: rgb(0x1d2529),
-    dim: rgb(0x5f6c73),
+    dim: rgb(0x56636a),
     accent: rgb(0xa9560b),
     on_accent: rgb(0xffffff),
     select: rgb(0xdfe5e6),
@@ -64,7 +68,7 @@ pub const LIGHT: Palette = Palette {
     field: rgb(0xffffff),
     green: rgb(0x1d7a41),
     red: rgb(0xb93831),
-    amber: rgb(0x8a6100),
+    amber: rgb(0x7d5800),
     add_bg: rgb(0xdff3e5),
     del_bg: rgb(0xfbe3e1),
     hunk_bg: rgb(0xeaf0f2),
@@ -77,13 +81,39 @@ pub fn palette(ui: &Ui) -> &'static Palette {
     if ui.visuals().dark_mode { &DARK } else { &LIGHT }
 }
 
+pub fn medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("medium".into()))
+}
+
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+/// IBM Plex d'abord ; les polices d'egui et du système comblent les manques.
+fn fonts() -> FontDefinitions {
+    let mut fonts = FontDefinitions::default();
+    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    let faces: [(&str, FontFamily, &'static [u8]); 4] = [
+        ("plex", FontFamily::Proportional, include_bytes!("../../assets/fonts/IBMPlexSans-Regular.ttf")),
+        ("plex-medium", FontFamily::Name("medium".into()), include_bytes!("../../assets/fonts/IBMPlexSans-Medium.ttf")),
+        ("plex-semibold", FontFamily::Name("semibold".into()), include_bytes!("../../assets/fonts/IBMPlexSans-SemiBold.ttf")),
+        ("plex-mono", FontFamily::Monospace, include_bytes!("../../assets/fonts/IBMPlexMono-Regular.ttf")),
+    ];
+    for (name, family, bytes) in faces {
+        fonts.font_data.insert(name.to_owned(), Arc::new(FontData::from_static(bytes)));
+        fonts.families.entry(family).or_insert_with(|| fallback.clone()).insert(0, name.to_owned());
+    }
+    fonts
+}
+
 pub fn apply_theme(ctx: &egui::Context) {
+    ctx.set_fonts(fonts());
     for (theme, p) in [(egui::Theme::Dark, &DARK), (egui::Theme::Light, &LIGHT)] {
         ctx.style_mut_of(theme, |s| {
             s.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
-            s.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
+            s.text_styles.insert(TextStyle::Button, medium(14.0));
             s.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
-            s.text_styles.insert(TextStyle::Heading, FontId::proportional(24.0));
+            s.text_styles.insert(TextStyle::Heading, semibold(18.0));
             s.text_styles.insert(TextStyle::Monospace, FontId::monospace(12.5));
             s.spacing.button_padding = vec2(12.0, 6.0);
             s.spacing.item_spacing = vec2(8.0, 6.0);
