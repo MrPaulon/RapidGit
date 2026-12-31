@@ -330,6 +330,7 @@ pub struct RapidGit {
     dark: bool,
     show_repos: bool,
     overview: HashMap<PathBuf, Result<Status, GitError>>,
+    repos_filter: String,
     dialog: Option<Dialog>,
     /// Branche dont la suppression a échoué faute de fusion.
     pending_delete: Option<String>,
@@ -362,6 +363,7 @@ impl RapidGit {
             dark: cc.egui_ctx.global_style().visuals.dark_mode,
             show_repos: false,
             overview: HashMap::new(),
+            repos_filter: String::new(),
             dialog: None,
             pending_delete: None,
             search: Search::default(),
@@ -1041,6 +1043,7 @@ mod tests {
             dark: true,
             show_repos: false,
             overview: HashMap::new(),
+            repos_filter: String::new(),
             dialog: None,
             pending_delete: None,
             search: Search::default(),

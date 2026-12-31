@@ -25,6 +25,8 @@ pub enum ErrorKind {
     WouldOverwrite,
     /// L'opération a laissé des conflits à corriger.
     Conflict,
+    /// Le dossier du dépôt n'existe pas ou plus.
+    Missing,
     /// Branche non fusionnée : `git branch -d` refuse de la supprimer.
     NotMerged,
     /// La signature GPG ou SSH du commit a échoué.
@@ -377,7 +379,7 @@ impl Repo {
     /// Ouvre le dépôt qui contient `path`.
     pub fn open(path: &Path) -> Result<Repo> {
         if !path.is_dir() {
-            return Err(format!("Ce dossier n'existe pas : {}", path.display()).into());
+            return Err(GitError::new(ErrorKind::Missing, format!("Ce dossier n'existe pas : {}", path.display())));
         }
         let mut cmd = command(path);
         cmd.args(["rev-parse", "--show-toplevel"]);
