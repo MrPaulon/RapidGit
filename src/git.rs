@@ -849,12 +849,13 @@ impl Repo {
         self.push_ext(cancel, status, false)
     }
 
-    /// `force` remplace la branche distante, mais seulement si elle n'a pas
-    /// bougé depuis le dernier fetch (`--force-with-lease`).
+    /// `force` remplace la branche distante, mais seulement si ses commits sont
+    /// déjà passés par la branche locale : `--force-with-lease` seul ne protège
+    /// plus dès qu'un fetch automatique a eu lieu.
     pub fn push_ext(&self, cancel: &Canceller, status: &Status, force: bool) -> Result<()> {
         let mut args = vec!["push".to_owned()];
         if force {
-            args.push("--force-with-lease".into());
+            args.extend(["--force-with-lease".into(), "--force-if-includes".into()]);
         }
         if status.ahead_behind.is_some() {
             // Branche suivie sous un autre nom : `push.default=simple` (le
@@ -960,10 +961,10 @@ fn explain_network_error(err: &str) -> GitError {
             "Connexion SSH refusée. Essaie « ssh -T git@github.com » dans un terminal pour charger ta clé ou accepter l'hôte.",
             err,
         )
-    } else if has(&["stale info"]) {
+    } else if has(&["stale info", "remote ref updated since checkout"]) {
         hinted(
             ErrorKind::Rejected,
-            "La branche distante a changé depuis ton dernier fetch : le push forcé est annulé pour ne rien écraser. Fais un fetch et regarde ce qui a changé.",
+            "La branche distante contient des commits que tu n'as pas intégrés : le push forcé est annulé pour ne rien écraser. Fais un pull d'abord.",
             err,
         )
     } else if has(&["[rejected]", "non-fast-forward", "fetch first"]) {

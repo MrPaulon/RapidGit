@@ -4,7 +4,7 @@ Client Git de bureau, 100 % Rust natif (egui). Pas de navigateur embarqué.
 
 ## Lancer
 
-Il faut [Rust](https://rustup.rs) récent et `git` 2.26 ou plus.
+Il faut [Rust](https://rustup.rs) récent et `git` 2.30 ou plus.
 
 ```sh
 cargo run --release              # rouvre le dernier dépôt
@@ -34,7 +34,7 @@ bureau (X11 ou Wayland, OpenGL, fontconfig, GTK 3).
   message et diff de chacun ;
 - mettre de côté et réappliquer les changements (stash) ;
 - fetch, pull, push, publication d'une nouvelle branche, push forcé protégé
-  (`--force-with-lease`), annulation, fetch automatique toutes les 10 minutes ;
+  (`--force-with-lease --force-if-includes`), annulation, fetch automatique toutes les 10 minutes ;
 - conflits signalés, commit de fusion ;
 - en cas d'erreur, la suite logique est proposée : pull après un push refusé,
   stash quand des changements bloquent, etc. ;

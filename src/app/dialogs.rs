@@ -103,10 +103,10 @@ impl RapidGit {
                     ui.heading("Push forcé ?");
                     ui.add_space(6.0);
                     ui.label(format!(
-                        "La branche distante {branch} sera remplacée par la tienne. Les commits qu'elle a et que tu n'as pas seront retirés."
+                        "La branche distante {branch} sera remplacée par la tienne. Les commits que tu as réécrits ou retirés y disparaîtront."
                     ));
                     ui.label(
-                        RichText::new("Par sécurité, le push est refusé si quelqu'un a poussé depuis ton dernier fetch (--force-with-lease).")
+                        RichText::new("Par sécurité, le push est refusé si la branche distante contient des commits que tu n'as jamais intégrés.")
                             .color(p.dim),
                     );
                     ui.add_space(10.0);

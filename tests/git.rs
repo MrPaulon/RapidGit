@@ -452,6 +452,24 @@ fn push_vers_un_autre_nom_et_push_force() {
 }
 
 #[test]
+fn push_force_refuse_apres_un_fetch_non_integre() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, b) = pair(t.path());
+    let (ra, rb) = (Repo::open(&a).unwrap(), Repo::open(&b).unwrap());
+    let c = Canceller::default();
+    fs::write(b.join("g.txt"), "b\n").unwrap();
+    commit_all(&rb, "travail de b");
+    rb.push(&c, &rb.status(false).unwrap()).unwrap();
+
+    ra.commit_ext(&[], &[], false, "réécrit", "", Operation::None, true).unwrap();
+    ra.fetch(&c).unwrap();
+    let err = ra.push_ext(&c, &ra.status(false).unwrap(), true).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Rejected);
+    assert!(err.contains("push forcé est annulé"), "{err}");
+    assert_eq!(sh(&t.path().join("distant.git"), &["log", "-1", "--format=%s", "main"]), "travail de b");
+}
+
+#[test]
 fn empreinte_du_diff() {
     let t = tempfile::tempdir().unwrap();
     let repo = init(t.path());
