@@ -692,7 +692,10 @@ impl RapidGit {
                 self.search.open && i.consume_key(egui::Modifiers::NONE, Key::Escape),
             )
         });
-        if commit && self.can_commit() {
+        let commit_visible = self.dialog.is_none()
+            && !self.show_repos
+            && self.open.as_ref().is_some_and(|o| o.tab == Tab::Changes);
+        if commit && commit_visible && self.can_commit() {
             actions.push(Action::Commit);
         }
         if refresh {
@@ -1090,6 +1093,43 @@ mod tests {
         app.poll(&ctx);
         wait(&mut app, |a| a.running.is_none());
         assert!(app.error.is_none());
+    }
+
+    fn commit_shortcut(app: &mut RapidGit) -> bool {
+        let ctx = app.ctx.clone();
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        });
+        ctx.begin_pass(input);
+        let mut actions = Vec::new();
+        app.shortcuts(&ctx, &mut actions);
+        ctx.end_pass().textures_delta.clear();
+        actions.iter().any(|a| matches!(a, Action::Commit))
+    }
+
+    #[test]
+    fn le_raccourci_ne_committe_que_si_la_zone_de_commit_est_visible() {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = app(t.path());
+        std::fs::write(t.path().join("a"), "1\n").unwrap();
+        refresh(&mut app);
+        let root = open(&app).repo.root.clone();
+        app.drafts.insert(root, Draft { summary: "message".into(), body: String::new() });
+        assert!(commit_shortcut(&mut app));
+
+        app.show_repos = true;
+        assert!(!commit_shortcut(&mut app));
+        app.show_repos = false;
+        app.dialog = Some(Dialog::ForcePush);
+        assert!(!commit_shortcut(&mut app));
+        app.dialog = None;
+        app.apply(Action::Tab(Tab::History));
+        assert!(!commit_shortcut(&mut app));
     }
 
     #[test]
