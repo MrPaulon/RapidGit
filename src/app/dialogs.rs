@@ -3,7 +3,7 @@
 use eframe::egui::{self, Id, Key, Modal, RichText, ScrollArea, TextEdit};
 
 use super::theme::palette;
-use super::widgets::action_button;
+use super::widgets::{Look, button};
 use super::{Action, RapidGit};
 use crate::git::{Change, Entry};
 
@@ -46,7 +46,7 @@ impl RapidGit {
                     ui.label(RichText::new("C'est définitif : git ne garde aucune copie.").color(p.dim));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if action_button(ui, "Annuler les changements", true, true).clicked() {
+                        if button(ui, Look::Primary, true, "Annuler les changements").clicked() {
                             actions.push(Action::Discard(std::mem::take(entries)));
                             close = true;
                         }
@@ -67,7 +67,7 @@ impl RapidGit {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         let ok = !name.trim().is_empty();
-                        if (action_button(ui, "Créer et y passer", ok, true).clicked() || enter) && ok {
+                        if (button(ui, Look::Primary, ok, "Créer et y passer").clicked() || enter) && ok {
                             actions.push(Action::CreateBranch(name.trim().to_owned()));
                             close = true;
                         }
@@ -90,7 +90,7 @@ impl RapidGit {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         let label = if *force { "Supprimer quand même" } else { "Supprimer" };
-                        if action_button(ui, label, true, true).clicked() {
+                        if button(ui, Look::Primary, true, label).clicked() {
                             actions.push(Action::DeleteBranch { name: name.clone(), force: *force });
                             close = true;
                         }
@@ -111,7 +111,7 @@ impl RapidGit {
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if action_button(ui, "Forcer le push", true, true).clicked() {
+                        if button(ui, Look::Primary, true, "Forcer le push").clicked() {
                             actions.push(Action::Push { force: true });
                             close = true;
                         }

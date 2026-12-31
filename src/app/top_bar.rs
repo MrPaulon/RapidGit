@@ -1,10 +1,13 @@
 //! Barre du haut : dépôt, branche, opérations réseau. Bandeaux d'erreur.
 
-use eframe::egui::{self, Align, Frame, Layout, Margin, Panel, RichText, ScrollArea, TextEdit, Ui, vec2};
+use eframe::egui::{
+    self, Align, Atoms, Button, CornerRadius, Frame, Layout, Margin, Panel, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, vec2,
+};
 
 use super::dialogs::Dialog;
-use super::theme::palette;
-use super::widgets::{action_button, chevron, dots, repo_name};
+use super::icons::{Icon, icon, logo};
+use super::theme::{medium, palette, semibold};
+use super::widgets::{Look, button, dots_menu, picker, relative_time, repo_name};
 use super::{Action, RapidGit};
 use crate::git::{ErrorKind, Operation};
 use crate::worker::JobKind;
@@ -13,12 +16,14 @@ impl RapidGit {
     pub(super) fn top_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = palette(ui);
         ui.horizontal_centered(|ui| {
-            let name = match &self.open {
-                Some(_) if self.show_repos => "Tous les dépôts".to_owned(),
-                Some(o) => repo_name(&o.repo.root),
-                None => "Ouvrir un dépôt".into(),
+            let max_width = ((ui.available_width() - 420.0) / 2.0 - 70.0).clamp(80.0, 260.0);
+            let repos_view = self.show_repos || self.open.is_none();
+            let (label, value) = match &self.open {
+                Some(o) if !self.show_repos => ("Dépôt", repo_name(&o.repo.root)),
+                _ if self.recents.is_empty() => ("Dépôt", "Ouvrir un dépôt".to_owned()),
+                _ => ("Vue", "Tous les dépôts".to_owned()),
             };
-            ui.menu_button((RichText::new(name).strong().size(15.0), chevron()), |ui| {
+            picker(ui, logo(26.0), label, (&value, p.text), max_width, |ui| {
                 ui.set_min_width(340.0);
                 if ui.button("Ouvrir un dossier…").clicked() {
                     actions.push(Action::Pick);
@@ -34,115 +39,137 @@ impl RapidGit {
                     }
                 }
             });
-
-            // Opération en cours : compteur et annulation.
-            if let Some(r) = self.running.as_ref().filter(|r| r.kind != JobKind::Commit) {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if r.kind.network() && ui.button("Annuler").clicked() {
+            if !repos_view {
+                let (rect, _) = ui.allocate_exact_size(vec2(1.0, 24.0), Sense::hover());
+                ui.painter().rect_filled(rect, 0.0, p.line);
+                self.branch_menu(ui, max_width, actions);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(r) = self.running.as_ref().filter(|r| r.kind != JobKind::Commit) {
+                    if r.kind.network() && button(ui, Look::Plain, true, "Annuler").clicked() {
                         actions.push(Action::Cancel);
                     }
                     let label = if r.kind == JobKind::AutoFetch { "Fetch automatique" } else { r.kind.label() };
                     ui.label(RichText::new(format!("{label} en cours, {} s", r.since.elapsed().as_secs())).color(p.dim));
                     ui.add(egui::Spinner::new().size(16.0).color(p.accent));
-                });
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-                return;
-            }
-
-            if self.show_repos || self.open.is_none() {
-                return;
-            }
-            self.branch_menu(ui, actions);
-
-            let Some(open) = &self.open else { return };
-            let st = &open.status;
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let idle = self.running.is_none() && open.loaded;
-                ui.menu_button(dots(), |ui| {
-                    ui.set_min_width(260.0);
-                    let changes = !st.entries.is_empty() && st.operation == Operation::None;
-                    if ui
-                        .add_enabled(idle && changes, egui::Button::new("Mettre de côté les changements"))
-                        .on_hover_text("git stash : range tous les changements, y compris les nouveaux fichiers")
-                        .clicked()
-                    {
-                        actions.push(Action::Stash);
-                    }
-                    let pop = match st.stashes {
-                        0 => "Réappliquer les changements mis de côté".to_owned(),
-                        n => format!("Réappliquer les changements mis de côté ({n})"),
-                    };
-                    if ui.add_enabled(idle && st.stashes > 0, egui::Button::new(pop)).on_hover_text("git stash pop").clicked() {
-                        actions.push(Action::StashPop);
-                    }
-                    ui.separator();
-                    if ui.checkbox(&mut self.settings.auto_fetch, "Fetch automatique (toutes les 10 min)").changed() {
-                        actions.push(Action::SaveSettings);
-                    }
-                    if ui.checkbox(&mut self.settings.syntax_highlighting, "Coloration syntaxique").changed() {
-                        actions.push(Action::SaveSettings);
-                    }
-                    ui.separator();
-                    if ui.button("Ouvrir le dossier du dépôt").clicked() {
-                        crate::system::open(&open.repo.root);
-                        ui.close();
-                    }
-                });
-
-                let (ahead, behind) = st.ahead_behind.unwrap_or((0, 0));
-                let published = st.ahead_behind.is_some();
-                let push = match (published, ahead) {
-                    (false, _) => "Publier la branche".to_owned(),
-                    (true, 0) => "Push".to_owned(),
-                    (true, n) => format!("Push  {n} ↑"),
-                };
-                let can_push = idle && st.branch.is_some() && !st.unborn && (!published || ahead > 0);
-                // Un seul bouton est mis en avant : la prochaine étape utile.
-                let push_first = can_push && published && behind == 0;
-                let response = action_button(ui, &push, can_push, push_first);
-                if response.clicked() {
-                    actions.push(Action::Push { force: false });
-                }
-                if published && idle && st.branch.is_some() {
-                    response.context_menu(|ui| {
-                        if ui.button("Push forcé…").clicked() {
-                            actions.push(Action::Dialog(Dialog::ForcePush));
-                            ui.close();
-                        }
-                    });
-                }
-                let pull = if behind > 0 { format!("Pull  {behind} ↓") } else { "Pull".into() };
-                let can_pull = idle && published && st.operation == Operation::None;
-                if action_button(ui, &pull, can_pull, can_pull && behind > 0).clicked() {
-                    actions.push(Action::Pull);
-                }
-                if action_button(ui, "Fetch", idle, false).clicked() {
-                    actions.push(Action::Fetch);
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                } else if !repos_view {
+                    self.sync_buttons(ui, actions);
+                } else if let Some(open) = &self.open
+                    && button(ui, Look::Plain, true, format!("Retour à {}", repo_name(&open.repo.root))).clicked()
+                {
+                    actions.push(Action::ShowRepos(false));
                 }
             });
         });
     }
 
-    fn branch_menu(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    /// Fetch, Pull et Push, dessinés de droite à gauche. Un seul est mis en
+    /// avant : la prochaine étape utile.
+    fn sync_buttons(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let p = palette(ui);
+        let Some(open) = &self.open else { return };
+        let st = &open.status;
+        let idle = self.running.is_none() && open.loaded;
+        dots_menu(ui, "Plus d'actions", |ui| {
+            ui.set_min_width(260.0);
+            let changes = !st.entries.is_empty() && st.operation == Operation::None;
+            if ui
+                .add_enabled(idle && changes, Button::new("Mettre de côté les changements"))
+                .on_hover_text("git stash : range tous les changements, y compris les nouveaux fichiers")
+                .clicked()
+            {
+                actions.push(Action::Stash);
+            }
+            let pop = match st.stashes {
+                0 => "Réappliquer les changements mis de côté".to_owned(),
+                n => format!("Réappliquer les changements mis de côté ({n})"),
+            };
+            if ui.add_enabled(idle && st.stashes > 0, Button::new(pop)).on_hover_text("git stash pop").clicked() {
+                actions.push(Action::StashPop);
+            }
+            ui.separator();
+            if ui.checkbox(&mut self.settings.auto_fetch, "Fetch automatique (toutes les 10 min)").changed() {
+                actions.push(Action::SaveSettings);
+            }
+            if ui.checkbox(&mut self.settings.syntax_highlighting, "Coloration syntaxique").changed() {
+                actions.push(Action::SaveSettings);
+            }
+            ui.separator();
+            if ui.button("Ouvrir le dossier du dépôt").clicked() {
+                crate::system::open(&open.repo.root);
+                ui.close();
+            }
+        });
+
+        let (ahead, behind) = st.ahead_behind.unwrap_or((0, 0));
+        let published = st.ahead_behind.is_some();
+        let calm = idle && st.operation == Operation::None;
+        let can_push = calm && st.branch.is_some() && !st.unborn && (!published || ahead > 0);
+        let can_pull = calm && published;
+        ui.spacing_mut().item_spacing.x = -1.0;
+        let mut segment = |icon_kind, text: &str, n: u32, enabled: bool, main: bool, radius: CornerRadius| {
+            let ink = if main { p.on_accent } else { p.text };
+            let font = if main { semibold(14.0) } else { medium(14.0) };
+            let mut atoms = Atoms::new((icon(icon_kind, 16.0, Some(ink)), RichText::new(text).font(font).color(ink)));
+            if n > 0 {
+                atoms.push_right(RichText::new(n.to_string()).monospace().color(ink));
+            }
+            let mut b = Button::new(atoms).min_size(vec2(0.0, 32.0)).corner_radius(radius);
+            if main {
+                b = b.fill(p.accent).stroke(Stroke::new(1.0, p.accent));
+            }
+            ui.add_enabled(enabled, b)
+        };
+        let (left, right) = (CornerRadius { nw: 7, sw: 7, ne: 0, se: 0 }, CornerRadius { ne: 7, se: 7, nw: 0, sw: 0 });
+        // Publier crée une branche distante : jamais mis en avant.
+        let push_text = if published { "Push" } else { "Publier la branche" };
+        let push = segment(Icon::Up, push_text, ahead, can_push, can_push && published && behind == 0, right);
+        if push.clicked() {
+            actions.push(Action::Push { force: false });
+        }
+        if published && idle && st.branch.is_some() {
+            push.context_menu(|ui| {
+                if ui.button("Push forcé…").clicked() {
+                    actions.push(Action::Dialog(Dialog::ForcePush));
+                    ui.close();
+                }
+            });
+        }
+        if segment(Icon::Down, "Pull", behind, can_pull, can_pull && behind > 0, CornerRadius::ZERO).clicked() {
+            actions.push(Action::Pull);
+        }
+        if segment(Icon::Refresh, "Fetch", 0, idle, false, left).clicked() {
+            actions.push(Action::Fetch);
+        }
+        ui.add_space(12.0);
+        if let Some(t) = st.fetched
+            && ui.available_width() > 140.0
+        {
+            ui.label(RichText::new(format!("Fetch {}", relative_time(t))).size(12.5).color(p.dim));
+        }
+    }
+
+    fn branch_menu(&mut self, ui: &mut Ui, max_width: f32, actions: &mut Vec<Action>) {
         let p = palette(ui);
         let Some(open) = &mut self.open else { return };
         if !open.loaded {
             return;
         }
-        ui.label(RichText::new("sur").color(p.dim));
-        let label = match &open.status.branch {
-            Some(b) => RichText::new(b).strong(),
-            None => RichText::new("HEAD détachée").color(p.amber),
+        let (value, color) = match &open.status.branch {
+            Some(b) => (b.clone(), p.text),
+            None => ("HEAD détachée".to_owned(), p.amber),
         };
         let idle = self.running.is_none();
-        let menu = ui.menu_button((label, chevron()), |ui| {
+        let mark = icon(Icon::Branch, 18.0, Some(p.dim));
+        let menu = picker(ui, mark, "Branche", (&value, color), max_width, |ui| {
             ui.set_min_width(320.0);
             ui.add(
                 TextEdit::singleline(&mut open.branch_filter)
                     .hint_text("Filtrer les branches")
                     .desired_width(f32::INFINITY),
             );
-            if ui.add_enabled(idle && !open.status.unborn, egui::Button::new("Nouvelle branche…")).clicked() {
+            if ui.add_enabled(idle && !open.status.unborn, Button::new("Nouvelle branche…")).clicked() {
                 actions.push(Action::Dialog(Dialog::NewBranch { name: String::new(), focus: true }));
                 ui.close();
             }
@@ -156,7 +183,7 @@ impl RapidGit {
                         Some(u) => format!("{}   → {u}", b.name),
                         None => b.name.clone(),
                     };
-                    let r = ui.add_enabled(idle, egui::Button::selectable(b.current, text).min_size(vec2(ui.available_width(), 0.0)));
+                    let r = ui.add_enabled(idle, Button::selectable(b.current, text).min_size(vec2(ui.available_width(), 0.0)));
                     if r.clicked() && !b.current {
                         actions.push(Action::Switch { name: b.name.clone(), remote: false });
                         ui.close();
@@ -182,7 +209,7 @@ impl RapidGit {
                     ui.label(RichText::new("Branches distantes").small().color(p.dim));
                     for b in remote {
                         let r = ui
-                            .add_enabled(idle, egui::Button::selectable(false, &b.name).min_size(vec2(ui.available_width(), 0.0)))
+                            .add_enabled(idle, Button::selectable(false, &b.name).min_size(vec2(ui.available_width(), 0.0)))
                             .on_hover_text("Crée une branche locale qui la suit");
                         if r.clicked() {
                             actions.push(Action::Switch { name: b.name.clone(), remote: true });
@@ -195,7 +222,7 @@ impl RapidGit {
                 }
             });
         });
-        if menu.response.clicked() {
+        if menu.clicked() {
             actions.push(Action::LoadBranches);
         }
     }

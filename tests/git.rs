@@ -509,3 +509,17 @@ fn empreinte_du_diff() {
     fs::write(t.path().join("a"), "333\n").unwrap();
     assert_ne!(before, repo.fingerprint(&e));
 }
+
+#[test]
+fn date_du_dernier_fetch_reussi() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, _) = pair(t.path());
+    let repo = Repo::open(&a).unwrap();
+    assert_eq!(repo.status(false).unwrap().fetched, None);
+    repo.fetch(&Canceller::default()).unwrap();
+    assert!(repo.status(false).unwrap().fetched.is_some());
+
+    sh(&a, &["remote", "set-url", "origin", "../absent.git"]);
+    assert!(repo.fetch(&Canceller::default()).is_err());
+    assert_eq!(repo.status(false).unwrap().fetched, None);
+}

@@ -5,7 +5,7 @@ use eframe::egui::{
 };
 
 use super::theme::palette;
-use super::widgets::{change_mark, file_label, hover_name};
+use super::widgets::{change_mark, dots_menu, file_label, hover_name};
 use super::{Action, MANY_UNTRACKED, Open, ROW, RapidGit, Tab};
 use crate::git::{Entry, IgnoreKind, Operation, ignore_pattern};
 use crate::worker::JobKind;
@@ -130,7 +130,7 @@ impl RapidGit {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let can = idle && open.checked_count > 0 && open.status.operation != Operation::Other;
                     ui.add_enabled_ui(can, |ui| {
-                        ui.menu_button(super::widgets::dots(), |ui| {
+                        dots_menu(ui, "Actions sur les fichiers cochés", |ui| {
                             let n = open.checked_count;
                             if ui.button(format!("Annuler les changements des {n} fichiers cochés…")).clicked() {
                                 let checked: Vec<Entry> = open

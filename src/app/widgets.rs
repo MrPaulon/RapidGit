@@ -1,45 +1,91 @@
 //! Petits éléments d'interface partagés.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{self, Align, Atom, Button, Color32, FontId, Layout, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
+use eframe::egui::containers::menu::MenuButton;
+use eframe::egui::text::{LayoutJob, TextWrapping};
+use eframe::egui::{
+    self, Align, Atom, Button, Color32, FontId, Galley, IntoAtoms, Layout, Rect, Response, RichText, Role, Sense, Stroke,
+    TextStyle, Ui, WidgetInfo, vec2,
+};
 
-use super::theme::{Palette, palette};
+use super::icons::{Icon, icon};
+use super::theme::{Palette, palette, semibold};
 use crate::git::{Change, Entry};
 
-pub fn action_button(ui: &mut Ui, text: &str, enabled: bool, primary: bool) -> egui::Response {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    Plain,
+    Primary,
+}
+
+pub fn button<'a>(ui: &mut Ui, look: Look, enabled: bool, atoms: impl IntoAtoms<'a>) -> Response {
     let p = palette(ui);
-    let mut label = RichText::new(text);
-    let mut button_fill = None;
-    if primary {
-        label = label.strong().color(p.on_accent);
-        button_fill = Some(p.accent);
+    let button = Button::new(atoms).min_size(vec2(0.0, 32.0));
+    if look == Look::Plain || !enabled {
+        return ui.add_enabled(enabled, button);
     }
-    let mut button = Button::new(label).min_size(vec2(0.0, 32.0));
-    if let Some(fill) = button_fill {
-        button = button.fill(fill);
-    }
-    ui.add_enabled(enabled, button)
-}
-
-/// Chevron des menus déroulants, dessiné : il ne dépend d'aucune police.
-pub fn chevron() -> Atom<'static> {
-    Atom::paint(vec2(10.0, 10.0), |ui, args| {
-        let r = Rect::from_center_size(args.rect.center(), vec2(8.0, 4.5));
-        let points = vec![r.left_top(), pos2(r.center().x, r.bottom()), r.right_top()];
-        ui.painter().add(Shape::line(points, Stroke::new(1.5, args.fallback_text_color)));
-    })
-}
-
-/// Les trois points d'un menu « plus d'actions », dessinés eux aussi.
-pub fn dots() -> Atom<'static> {
-    Atom::paint(vec2(16.0, 16.0), |ui, args| {
-        let c = args.rect.center();
-        for dx in [-5.0, 0.0, 5.0] {
-            ui.painter().circle_filled(pos2(c.x + dx, c.y), 1.6, args.fallback_text_color);
+    let (fill, ink) = (p.accent, p.on_accent);
+    ui.scope(|ui| {
+        ui.style_mut().text_styles.insert(TextStyle::Button, semibold(14.0));
+        let w = &mut ui.visuals_mut().widgets;
+        for (state, fill) in [
+            (&mut w.inactive, fill),
+            (&mut w.hovered, fill.gamma_multiply(0.9)),
+            (&mut w.active, fill.gamma_multiply(0.8)),
+            (&mut w.open, fill.gamma_multiply(0.8)),
+        ] {
+            state.weak_bg_fill = fill;
+            state.bg_stroke = Stroke::new(1.0, fill);
+            state.fg_stroke.color = ink;
         }
+        ui.add(button)
     })
+    .inner
+}
+
+/// Texte sur une ligne, coupé au-delà de `width`.
+pub fn one_line(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = TextWrapping::truncate_at_width(width);
+    ui.painter().layout_job(job)
+}
+
+/// Menu de la barre du haut : ce qu'on choisit, au-dessus du choix actuel.
+pub fn picker(
+    ui: &mut Ui,
+    mark: Atom<'_>,
+    label: &str,
+    value: (&str, Color32),
+    max_width: f32,
+    content: impl FnOnce(&mut Ui),
+) -> Response {
+    let p = palette(ui);
+    let label_line = one_line(ui, label, FontId::proportional(11.5), p.dim, max_width);
+    let value_line = one_line(ui, value.0, semibold(14.0), value.1, max_width);
+    let size = vec2(label_line.size().x.max(value_line.size().x), 34.0);
+    let lines = Atom::paint(size, move |ui, args| {
+        let r = args.rect;
+        ui.painter().galley(r.min, label_line.clone(), Color32::PLACEHOLDER);
+        ui.painter().galley(r.left_bottom() - vec2(0.0, value_line.size().y), value_line.clone(), Color32::PLACEHOLDER);
+    });
+    let button = Button::new((mark, lines, icon(Icon::Chevron, 16.0, Some(p.dim))))
+        .frame_when_inactive(false)
+        .min_size(vec2(0.0, 42.0));
+    let (response, _) = MenuButton::from_button(button).ui(ui, content);
+    let name = format!("{label} : {}", value.0);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), &name));
+    response.on_hover_text(value.0)
+}
+
+pub fn dots_menu(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
+    let dim = palette(ui).dim;
+    let button = Button::new(icon(Icon::Dots, 16.0, Some(dim))).frame_when_inactive(false).min_size(vec2(32.0, 32.0));
+    let (response, _) = MenuButton::from_button(button).ui(ui, content);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+    response.on_hover_text(label);
 }
 
 pub fn centered_message(ui: &mut Ui, title: &str, detail: &str) {

@@ -162,6 +162,8 @@ pub struct Status {
     /// Nombre de changements mis de côté (`git stash`).
     pub stashes: usize,
     pub untracked: usize,
+    /// Dernier fetch réussi, en secondes depuis 1970.
+    pub fetched: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -428,7 +430,15 @@ impl Repo {
         status.stashes = std::fs::read(self.git_dir.join("logs/refs/stash"))
             .map(|b| b.split(|&c| c == b'\n').filter(|l| !l.is_empty()).count())
             .unwrap_or(0);
+        status.fetched = self.last_fetch();
         Ok(status)
+    }
+
+    /// Git vide `FETCH_HEAD` au début d'un fetch : vide, le dernier a échoué.
+    fn last_fetch(&self) -> Option<i64> {
+        let meta = std::fs::metadata(self.git_dir.join("FETCH_HEAD")).ok().filter(|m| m.len() > 0)?;
+        let since = meta.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        Some(since.as_secs() as i64)
     }
 
     /// Change dès que le diff de `entry` peut changer : le fichier, l'index ou HEAD.

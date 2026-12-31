@@ -3,6 +3,7 @@
 mod dialogs;
 mod diff_view;
 mod history;
+mod icons;
 mod main_view;
 mod repos;
 mod sidebar;
@@ -965,7 +966,7 @@ impl eframe::App for RapidGit {
 
         let p = palette(ui);
         let bar = |x, y| Frame::new().fill(p.panel).inner_margin(Margin::symmetric(x, y));
-        Panel::top("barre").exact_size(52.0).frame(bar(12, 0)).show(ui, |ui| self.top_bar(ui, &mut actions));
+        Panel::top("barre").exact_size(56.0).frame(bar(12, 0)).show(ui, |ui| self.top_bar(ui, &mut actions));
         self.banners(ui, &mut actions);
         let repos_view = self.open.is_none() || self.show_repos;
         if !repos_view {

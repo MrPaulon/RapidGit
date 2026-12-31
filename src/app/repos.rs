@@ -3,7 +3,7 @@
 use eframe::egui::{self, Align, Frame, Layout, Margin, RichText, ScrollArea, Ui};
 
 use super::theme::palette;
-use super::widgets::{action_button, repo_name};
+use super::widgets::{Look, button, repo_name};
 use super::{Action, RapidGit};
 use crate::git::Operation;
 
@@ -24,23 +24,20 @@ impl RapidGit {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.opening {
                             ui.spinner();
-                        } else if action_button(ui, "Ouvrir un dossier…", !self.picking, self.recents.is_empty()).clicked() {
+                        } else if button(ui, Look::Primary, !self.picking, "Ouvrir un dossier…").clicked() {
                             actions.push(Action::Pick);
                         }
                         if !self.recents.is_empty() {
                             let idle = self.running.is_none();
-                            if action_button(ui, "Fetch de tous", idle, false)
+                            if button(ui, Look::Plain, idle, "Fetch de tous")
                                 .on_hover_text("Récupère les nouveautés de chaque dépôt, sans rien modifier")
                                 .clicked()
                             {
                                 actions.push(Action::FetchAll);
                             }
-                            if action_button(ui, "Rafraîchir", idle, false).clicked() {
+                            if button(ui, Look::Plain, idle, "Rafraîchir").clicked() {
                                 actions.push(Action::RefreshOverview);
                             }
-                        }
-                        if self.open.is_some() && self.show_repos && ui.button("Retour").clicked() {
-                            actions.push(Action::ShowRepos(false));
                         }
                     });
                 });
