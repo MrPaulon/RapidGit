@@ -783,6 +783,8 @@ impl Repo {
     /// Message et diff d'un commit (par rapport à son premier parent).
     pub fn show(&self, id: &str) -> Result<(String, Diff)> {
         let cmd = self.git(&[
+            "-c",
+            "core.quotepath=off",
             "show",
             "--no-color",
             "--no-ext-diff",

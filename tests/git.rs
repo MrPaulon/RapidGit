@@ -417,14 +417,14 @@ fn historique_et_contenu_d_un_commit() {
     let (a, _) = pair(t.path());
     let repo = Repo::open(&a).unwrap();
     fs::write(a.join("f.txt"), "2\n").unwrap();
-    fs::write(a.join("g.txt"), "g\n").unwrap();
+    fs::write(a.join("été.txt"), "g\n").unwrap();
     commit_all(&repo, "deuxième\n\ncorps");
     let log = repo.log(10).unwrap();
     assert_eq!(log.iter().map(|c| (c.summary.as_str(), c.local_only)).collect::<Vec<_>>(), [("deuxième", true), ("premier", false)]);
     let (message, diff) = repo.show(&log[0].id).unwrap();
     assert_eq!(message, "deuxième\n\ncorps");
     let files: Vec<_> = diff.lines.iter().filter(|l| l.kind == Kind::File).map(|l| diff.full_text(l)).collect();
-    assert_eq!(files, ["f.txt", "g.txt"]);
+    assert_eq!(files, ["f.txt", "été.txt"]);
     assert_eq!((diff.added, diff.removed), (2, 1));
 }
 
