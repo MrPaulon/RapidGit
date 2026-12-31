@@ -183,12 +183,16 @@ fn repo_row(ui: &mut Ui, response: Response, path: &Path, overview: &Overview, a
                 Some((0, 0)) => ("Synchronisé".to_owned(), regular(), p.dim),
                 Some((ahead, 0)) => (format!("{ahead} à pousser"), medium(14.0), p.accent),
                 Some((0, behind)) => (format!("{behind} à tirer"), medium(14.0), p.accent),
-                Some((ahead, behind)) => (format!("{behind} à tirer, {ahead} à pousser"), medium(14.0), p.accent),
+                Some((_, behind)) => (format!("{behind} à tirer"), medium(14.0), p.accent),
                 None if st.unborn => ("Aucun commit".to_owned(), regular(), p.dim),
                 None if st.branch.is_some() => ("Non publiée".to_owned(), regular(), p.dim),
                 None => (String::new(), regular(), p.dim),
             };
-            lines(2, (&sync.0, sync.1, sync.2), "", 0.0);
+            let also = match st.ahead_behind {
+                Some((ahead, behind)) if ahead > 0 && behind > 0 => format!("{ahead} à pousser"),
+                _ => String::new(),
+            };
+            lines(2, (&sync.0, sync.1, sync.2), &also, 0.0);
 
             let files = match st.entries.len() {
                 _ if st.operation != Operation::None => ("Opération en cours".to_owned(), p.red),

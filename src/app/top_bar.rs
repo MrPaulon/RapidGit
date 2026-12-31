@@ -1,13 +1,13 @@
 //! Barre du haut : dépôt, branche, opérations réseau. Bandeaux d'erreur.
 
 use eframe::egui::{
-    self, Align, Atoms, Button, CornerRadius, Frame, Layout, Margin, Panel, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, vec2,
+    self, Align, Atoms, Button, CornerRadius, Frame, Layout, Margin, Panel, RichText, ScrollArea, Sense, Stroke, Ui, vec2,
 };
 
 use super::dialogs::Dialog;
 use super::icons::{Icon, icon, logo, paint_icon};
 use super::theme::{medium, palette, semibold};
-use super::widgets::{Look, button, dots_menu, picker, relative_time, repo_name};
+use super::widgets::{Look, button, dots_menu, picker, relative_time, repo_name, search_field};
 use super::{Action, RapidGit};
 use crate::git::{ErrorKind, Operation};
 use crate::worker::JobKind;
@@ -16,8 +16,9 @@ impl RapidGit {
     pub(super) fn top_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = palette(ui);
         ui.horizontal_centered(|ui| {
-            let max_width = ((ui.available_width() - 420.0) / 2.0 - 70.0).clamp(80.0, 260.0);
             let repos_view = self.show_repos || self.open.is_none();
+            let room = if repos_view { 260.0 } else { (ui.available_width() - 420.0) / 2.0 - 70.0 };
+            let max_width = room.clamp(80.0, 260.0);
             let (label, value) = match &self.open {
                 Some(o) if !self.show_repos => ("Dépôt", repo_name(&o.repo.root)),
                 _ if self.recents.is_empty() => ("Dépôt", "Ouvrir un dépôt".to_owned()),
@@ -164,11 +165,7 @@ impl RapidGit {
         let mark = icon(Icon::Branch, 18.0, Some(p.dim));
         let menu = picker(ui, mark, "Branche", (&value, color), max_width, |ui| {
             ui.set_min_width(320.0);
-            ui.add(
-                TextEdit::singleline(&mut open.branch_filter)
-                    .hint_text("Filtrer les branches")
-                    .desired_width(f32::INFINITY),
-            );
+            ui.add(search_field(&mut open.branch_filter, "Filtrer les branches", p));
             if ui.add_enabled(idle && !open.status.unborn, Button::new("Nouvelle branche…")).clicked() {
                 actions.push(Action::Dialog(Dialog::NewBranch { name: String::new(), focus: true }));
                 ui.close();
@@ -176,7 +173,7 @@ impl RapidGit {
             ui.separator();
             let needle = open.branch_filter.trim().to_lowercase();
             let shown = |name: &str| needle.is_empty() || name.to_lowercase().contains(&needle);
-            ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+            ScrollArea::vertical().max_height(380.0).min_scrolled_height(380.0).show(ui, |ui| {
                 ui.label(RichText::new("Branches locales").small().color(p.dim));
                 for b in open.branches.iter().filter(|b| !b.remote && shown(&b.name)) {
                     let text = match &b.upstream {
@@ -264,7 +261,7 @@ impl RapidGit {
                             }
                             _ => {}
                         }
-                        ScrollArea::vertical().id_salt("texte-erreur").max_height(160.0).show(ui, |ui| {
+                        ScrollArea::vertical().id_salt("texte-erreur").max_height(160.0).min_scrolled_height(160.0).show(ui, |ui| {
                             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                 ui.add(egui::Label::new(text).wrap().selectable(true));
                             });

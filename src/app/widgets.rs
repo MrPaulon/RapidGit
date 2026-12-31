@@ -206,7 +206,13 @@ pub fn picker(
     let button = Button::new((mark, lines, icon(Icon::Chevron, 16.0, Some(p.dim))))
         .frame_when_inactive(false)
         .min_size(vec2(0.0, 42.0));
-    let (response, _) = MenuButton::from_button(button).ui(ui, content);
+    let (response, _) = MenuButton::from_button(button).ui(ui, |ui| {
+        ui.spacing_mut().button_padding = vec2(10.0, 6.0);
+        let selection = &mut ui.visuals_mut().selection;
+        selection.bg_fill = p.select;
+        selection.stroke.color = p.text;
+        content(ui);
+    });
     let name = format!("{label} : {}", value.0);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), &name));
     response.on_hover_text(value.0)
