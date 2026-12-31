@@ -61,7 +61,7 @@ pub enum JobKind {
 impl JobKind {
     /// Les opérations réseau s'affichent avec un compteur et peuvent s'annuler.
     pub fn network(self) -> bool {
-        matches!(self, JobKind::Fetch | JobKind::FetchAll | JobKind::Pull | JobKind::Push)
+        matches!(self, JobKind::Fetch | JobKind::AutoFetch | JobKind::FetchAll | JobKind::Pull | JobKind::Push)
     }
 
     pub fn label(self) -> &'static str {

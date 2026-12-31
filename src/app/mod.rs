@@ -34,6 +34,8 @@ const MIN_POLL: Duration = Duration::from_secs(3);
 /// Avec surveillance : simple filet de sécurité.
 const WATCHED_POLL: Duration = Duration::from_secs(30);
 const AUTO_FETCH: Duration = Duration::from_secs(10 * 60);
+/// Un serveur muet ne doit pas bloquer les autres opérations.
+const AUTO_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// Au-delà, un dossier manque sans doute dans le .gitignore.
 const MANY_UNTRACKED: usize = 1000;
 
@@ -629,6 +631,13 @@ impl RapidGit {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(i.focused));
         let gained = focused && !self.had_focus;
         self.had_focus = focused;
+        if let Some(r) = &self.running
+            && r.kind == JobKind::AutoFetch
+            && r.since.elapsed() >= AUTO_FETCH_TIMEOUT
+            && !r.cancel.is_cancelled()
+        {
+            r.cancel.cancel();
+        }
         let Some(open) = &mut self.open else { return };
         if open.watcher.as_ref().is_some_and(Watcher::take) {
             open.fs_changed = true;
@@ -1064,6 +1073,23 @@ mod tests {
         assert_eq!(open(&app).status.operation, Operation::Merge);
         assert!(!open(&app).amend);
         assert_eq!(draft(&app), "brouillon");
+    }
+
+    #[test]
+    fn un_fetch_automatique_sans_reponse_est_abandonne() {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = app(t.path());
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        git(t.path(), &["remote", "add", "origin", &format!("git://{}/x", server.local_addr().unwrap())]);
+        app.start(Job::AutoFetch);
+        let ctx = app.ctx.clone();
+        app.poll(&ctx);
+        assert!(!app.running.as_ref().unwrap().cancel.is_cancelled());
+
+        app.running.as_mut().unwrap().since = Instant::now().checked_sub(AUTO_FETCH_TIMEOUT).unwrap();
+        app.poll(&ctx);
+        wait(&mut app, |a| a.running.is_none());
+        assert!(app.error.is_none());
     }
 
     #[test]
