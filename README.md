@@ -18,7 +18,8 @@ bureau (X11 ou Wayland, OpenGL, fontconfig, GTK 3).
 ## Fonctions
 
 - **Tous les dépôts** : l'état de chaque dépôt récent (branche, commits à
-  pousser ou à tirer, fichiers modifiés, stash) et un fetch de tous d'un clic ;
+  pousser ou à tirer, fichiers modifiés, stash) dans un tableau filtrable, et un
+  fetch de tous d'un clic ;
 - fichiers modifiés, filtre, diff de chaque fichier, avec coloration
   syntaxique, mots changés mis en avant et recherche (Ctrl/⌘ + F) ;
 - commit de tous les fichiers, d'une sélection, ou **de certaines lignes
@@ -30,12 +31,13 @@ bureau (X11 ou Wayland, OpenGL, fontconfig, GTK 3).
   l'Explorateur, ajouter au `.gitignore` (le fichier, son extension, son
   dossier) ;
 - **branches** : changer, créer, supprimer, suivre une branche distante ;
-- **historique** : liste des commits (ceux pas encore poussés sont marqués),
-  message et diff de chacun ;
+- **historique** : commits à pousser d'un côté, déjà poussés de l'autre, avec le
+  message et le diff de chacun ;
 - mettre de côté et réappliquer les changements (stash) ;
 - fetch, pull, push, publication d'une nouvelle branche, push forcé protégé
   (`--force-with-lease --force-if-includes`), annulation, fetch automatique toutes les 10 minutes ;
-- conflits signalés, commit de fusion ;
+- **fusions** : fichiers à corriger regroupés, commit de fusion une fois les
+  conflits réglés, ou abandon de la fusion ;
 - en cas d'erreur, la suite logique est proposée : pull après un push refusé,
   stash quand des changements bloquent, etc. ;
 - brouillons de commit conservés d'une session à l'autre ;
@@ -70,7 +72,8 @@ terminal (pinentry-mac sous macOS, ou un agent déjà déverrouillé).
 | `src/config.rs` | Dépôts récents, brouillons, réglages |
 | `src/system.rs` | Ouvrir un fichier, l'afficher dans le gestionnaire de fichiers |
 | `src/icon.rs` | Icône dessinée par le code |
-| `src/app/` | Interface : `mod.rs` (état et actions), `top_bar.rs`, `sidebar.rs`, `main_view.rs`, `history.rs`, `repos.rs`, `diff_view.rs`, `dialogs.rs`, `theme.rs` |
+| `src/app/` | Interface : `mod.rs` (état et actions), `top_bar.rs`, `sidebar.rs`, `main_view.rs`, `history.rs`, `repos.rs`, `diff_view.rs`, `dialogs.rs`, `widgets.rs`, `icons.rs`, `theme.rs` |
+| `assets/fonts/` | IBM Plex Sans et Mono, intégrées à l'exécutable (licence OFL) |
 
 Choix faits pour la vitesse :
 
