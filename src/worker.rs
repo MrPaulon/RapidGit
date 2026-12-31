@@ -230,7 +230,9 @@ impl Worker {
                     o.send(Event::Diff { session: r.session, entry: r.entry.clone(), result: Ok(diff.clone()), took });
                 }
                 if generation.load(Ordering::Relaxed) != r.generation {
-                    continue; // Un autre fichier est déjà demandé.
+                    // La demande suivante peut porter sur le même fichier : elle devra le colorer.
+                    last = None;
+                    continue;
                 }
                 if let Ok(diff) = &mut result {
                     highlight::highlight(diff, &r.entry.name, dark);
