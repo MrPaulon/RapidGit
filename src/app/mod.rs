@@ -461,6 +461,9 @@ impl RapidGit {
                     match result {
                         Ok(repo) => {
                             config::remember(&mut self.recents, &repo.root);
+                            if let Some(previous) = &mut self.open {
+                                previous.stop_amend(&mut self.drafts);
+                            }
                             let watcher = Watcher::new(&repo.root, self.ctx.clone());
                             self.open = Some(Open::new(repo, watcher));
                             self.show_repos = false;
@@ -588,6 +591,12 @@ impl RapidGit {
                     open.amend = false;
                     open.partial.clear();
                     self.drafts_changed = Some(Instant::now());
+                }
+                if let Some(open) = &mut self.open
+                    && matches!(kind, JobKind::Switch | JobKind::Pull)
+                {
+                    // Le dernier commit n'est plus celui que l'on modifiait.
+                    open.stop_amend(&mut self.drafts);
                 }
                 if kind == JobKind::FetchAll {
                     self.worker.overview(&self.recents);
@@ -1053,6 +1062,18 @@ mod tests {
         std::fs::copy(t.path().join(".git/refs/heads/main"), t.path().join(".git/MERGE_HEAD")).unwrap();
         refresh(&mut app);
         assert_eq!(open(&app).status.operation, Operation::Merge);
+        assert!(!open(&app).amend);
+        assert_eq!(draft(&app), "brouillon");
+    }
+
+    #[test]
+    fn changer_de_branche_rend_le_brouillon() {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = amending(t.path());
+        git(t.path(), &["branch", "autre"]);
+        app.apply(Action::Switch { name: "autre".into(), remote: false });
+        wait(&mut app, |a| a.running.is_none() && !a.status_pending);
+        assert_eq!(open(&app).status.branch.as_deref(), Some("autre"));
         assert!(!open(&app).amend);
         assert_eq!(draft(&app), "brouillon");
     }
