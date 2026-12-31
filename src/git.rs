@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
@@ -307,7 +307,12 @@ fn clean_stderr(stderr: &[u8]) -> String {
 }
 
 /// Exécute la commande, en lui envoyant éventuellement `input` sur stdin.
-fn run(mut cmd: Command, input: Option<Vec<u8>>) -> Result<Vec<u8>> {
+fn run(cmd: Command, input: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    let out = output(cmd, input)?;
+    if out.status.success() { Ok(out.stdout) } else { Err(failure(&out)) }
+}
+
+fn output(mut cmd: Command, input: Option<Vec<u8>>) -> Result<Output> {
     if input.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -322,9 +327,10 @@ fn run(mut cmd: Command, input: Option<Vec<u8>>) -> Result<Vec<u8>> {
     if let Some(w) = writer {
         let _ = w.join();
     }
-    if out.status.success() {
-        return Ok(out.stdout);
-    }
+    Ok(out)
+}
+
+fn failure(out: &Output) -> GitError {
     let mut message = clean_stderr(&out.stderr);
     if message.is_empty() {
         message = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -332,7 +338,7 @@ fn run(mut cmd: Command, input: Option<Vec<u8>>) -> Result<Vec<u8>> {
     if message.is_empty() {
         message = format!("git a échoué ({})", out.status);
     }
-    Err(message.into())
+    message.into()
 }
 
 /// Lit la sortie de `cmd` sans dépasser [`MAX_DIFF_BYTES`] ; `None` si c'est trop.
@@ -819,14 +825,26 @@ impl Repo {
     }
 
     pub fn stash_pop(&self) -> Result<()> {
-        match run(self.stash_command(&["pop", "--quiet"]), None) {
-            Ok(_) => Ok(()),
-            Err(e) if e.contains("CONFLICT") || e.contains("conflict") => Err(GitError::new(
+        // Sans `--quiet`, qui masquerait les lignes « CONFLICT ».
+        let out = output(self.stash_command(&["pop"]), None)?;
+        if out.status.success() {
+            return Ok(());
+        }
+        if String::from_utf8_lossy(&out.stdout).contains("CONFLICT") {
+            return Err(GitError::new(
                 ErrorKind::Conflict,
                 "Les changements mis de côté entrent en conflit. Corrige les fichiers marqués « ! » : le stash est conservé, supprime-le ensuite avec « git stash drop ».",
-            )),
-            Err(e) => Err(explain_local_error(e)),
+            ));
         }
+        let e = failure(&out);
+        if e.contains("already exists, no checkout") {
+            return Err(hinted(
+                ErrorKind::Other,
+                "Un fichier mis de côté existe déjà sur le disque. Déplace-le ou supprime-le, puis recommence : le stash est conservé.",
+                &e,
+            ));
+        }
+        Err(explain_local_error(e))
     }
 
     // ----------------------------------------------------------- réseau
@@ -991,7 +1009,7 @@ fn explain_local_error(e: GitError) -> GitError {
             "Des changements non committés seraient écrasés. Committe-les ou mets-les de côté d'abord.",
             &e,
         )
-    } else if e.contains("already exists") {
+    } else if e.contains("a branch named") {
         hinted(ErrorKind::Other, "Une branche de ce nom existe déjà.", &e)
     } else {
         e

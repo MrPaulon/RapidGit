@@ -412,6 +412,33 @@ fn stash_et_gitignore() {
 }
 
 #[test]
+fn erreurs_de_stash_pop() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(t.path());
+    fs::write(t.path().join("a"), "1\n").unwrap();
+    commit_all(&repo, "base");
+    let err = repo.create_branch("main").unwrap_err();
+    assert!(err.contains("Une branche de ce nom existe déjà"), "{err}");
+
+    fs::write(t.path().join("neuf"), "n\n").unwrap();
+    repo.stash().unwrap();
+    fs::write(t.path().join("neuf"), "autre\n").unwrap();
+    let err = repo.stash_pop().unwrap_err();
+    assert!(err.contains("existe déjà sur le disque"), "{err}");
+    assert_eq!(fs::read_to_string(t.path().join("neuf")).unwrap(), "autre\n");
+    assert_eq!(repo.status(false).unwrap().stashes, 1);
+
+    fs::remove_file(t.path().join("neuf")).unwrap();
+    repo.stash_pop().unwrap();
+    fs::write(t.path().join("a"), "2\n").unwrap();
+    repo.stash().unwrap();
+    fs::write(t.path().join("a"), "3\n").unwrap();
+    commit_all(&repo, "autre version");
+    assert_eq!(repo.stash_pop().unwrap_err().kind, ErrorKind::Conflict);
+    assert_eq!(repo.status(false).unwrap().stashes, 1);
+}
+
+#[test]
 fn historique_et_contenu_d_un_commit() {
     let t = tempfile::tempdir().unwrap();
     let (a, _) = pair(t.path());
