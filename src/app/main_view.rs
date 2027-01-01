@@ -18,6 +18,7 @@ impl RapidGit {
     pub(super) fn main_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         self.update_search();
         match self.open.as_ref().map(|o| o.tab) {
+            _ if self.open.as_ref().is_some_and(|o| o.pr_view.is_some()) => self.pr_view(ui, actions),
             Some(Tab::History) if self.open.as_ref().is_some_and(|o| o.blame) => self.blame_view(ui, actions),
             Some(Tab::History) => self.commit_view(ui, actions),
             Some(Tab::Stash) => self.stash_view(ui, actions),
@@ -106,7 +107,8 @@ impl RapidGit {
             search: &needle,
             current_match: current.filter(|_| self.search.open),
             blame: shown.blame.as_ref(),
-            file_menu: true,
+            // Les fichiers d'une PR ne sont pas forcément dans la branche actuelle.
+            file_menu: shown.pr.is_none(),
         };
         match show_diff(ui, &shown.diff, &opts, p) {
             Some(DiffClick::FileHistory { line, blame }) => {

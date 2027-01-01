@@ -23,7 +23,7 @@ use eframe::egui::{self, Frame, Key, Margin, Panel, Ui};
 use crate::config::{self, Draft, Settings};
 use crate::conflict::Side;
 use crate::diff::{Diff, Kind};
-use crate::forge::{Checks, Host, NewPr, Prs};
+use crate::forge::{Checks, Host, Method, NewPr, Prs};
 use crate::git::{
     Branch, Canceller, Change, Commit, Entry, ErrorKind, GitError, Operation, Partial, Repo, RepoPath, Scope, Stash, Status, Take,
     missing_from_merge,
@@ -176,6 +176,8 @@ struct Open {
     host: Option<Host>,
     prs: Option<Result<Prs, GitError>>,
     prs_asked: Instant,
+    /// PR affichée à la place du diff.
+    pr_view: Option<u32>,
     /// PR en cours de rédaction, et sa branche.
     pr_form: Option<(String, NewPr)>,
     watcher: Option<Watcher>,
@@ -219,6 +221,7 @@ impl Open {
             host: None,
             prs: None,
             prs_asked: Instant::now(),
+            pr_view: None,
             pr_form: None,
             watcher,
             fs_changed: false,
@@ -355,15 +358,21 @@ impl Open {
 
     fn current_diff(&self) -> Option<&Diff> {
         match self.tab {
+            _ if self.pr_view.is_some() => self.shown_diff(),
             Tab::Changes => self.diff.as_ref().filter(|(p, _)| Some(p) == self.selected.as_ref()).map(|(_, d)| d),
-            Tab::History | Tab::Stash => {
-                self.shown.as_ref().filter(|(t, _)| Some(t) == self.target().as_ref()).map(|(_, s)| &s.diff)
-            }
+            Tab::History | Tab::Stash => self.shown_diff(),
         }
+    }
+
+    fn shown_diff(&self) -> Option<&Diff> {
+        self.shown.as_ref().filter(|(t, _)| Some(t) == self.target().as_ref()).map(|(_, s)| &s.diff)
     }
 
     /// Ce que la zone centrale doit montrer, hors changements en cours.
     fn target(&self) -> Option<Target> {
+        if let Some(number) = self.pr_view {
+            return Some(Target::Pr(number));
+        }
         match self.tab {
             Tab::Changes => None,
             Tab::History => {
@@ -432,6 +441,9 @@ enum Action {
     AskPr,
     CreatePr,
     CheckoutPr(u32),
+    ShowPr(u32),
+    ClosePr,
+    MergePr { number: u32, method: Method, head: String },
     Ignore(String),
     ShowRepos(bool),
     RefreshOverview,
@@ -879,6 +891,9 @@ impl RapidGit {
                 if matches!(kind, JobKind::Switch | JobKind::CreateBranch | JobKind::CheckoutPr) {
                     self.show_scope(Scope::Head);
                 }
+                if kind == JobKind::MergePr {
+                    self.close_pr();
+                }
                 if kind == JobKind::FetchAll {
                     self.worker.overview(&self.recents);
                 }
@@ -903,11 +918,11 @@ impl RapidGit {
             if matches!(kind, JobKind::Stash | JobKind::StashPop | JobKind::StashDrop) {
                 self.load_stashes();
             }
-            if matches!(kind, JobKind::Switch | JobKind::CreateBranch | JobKind::DeleteBranch | JobKind::Fetch | JobKind::Pull | JobKind::Merge | JobKind::CheckoutPr) {
+            if matches!(kind, JobKind::Switch | JobKind::CreateBranch | JobKind::DeleteBranch | JobKind::Fetch | JobKind::Pull | JobKind::Merge | JobKind::CheckoutPr | JobKind::MergePr) {
                 self.worker.branches(self.session, &open.repo);
             }
         }
-        if matches!(kind, JobKind::Fetch | JobKind::AutoFetch | JobKind::Pull | JobKind::Push | JobKind::CreatePr) {
+        if matches!(kind, JobKind::Fetch | JobKind::AutoFetch | JobKind::Pull | JobKind::Push | JobKind::CreatePr | JobKind::MergePr) {
             self.load_prs();
         }
         self.refresh(true);
@@ -1011,6 +1026,7 @@ impl RapidGit {
         if self.dialog.is_none()
             && !ctx.egui_wants_keyboard_input()
             && let Some(open) = &mut self.open
+            && open.pr_view.is_none()
         {
             let (up, down) = ctx.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
             if up != down {
@@ -1042,7 +1058,27 @@ impl RapidGit {
         }
     }
 
+    fn close_pr(&mut self) {
+        if let Some(open) = &mut self.open
+            && open.pr_view.take().is_some()
+        {
+            self.search.stale = true;
+            self.show_target();
+        }
+    }
+
     fn apply(&mut self, action: Action) {
+        if matches!(
+            action,
+            Action::Select(_)
+                | Action::SelectCommit(_)
+                | Action::SelectStash(_)
+                | Action::Tab(_)
+                | Action::WholeCommit(_)
+                | Action::ClosePr
+        ) {
+            self.close_pr();
+        }
         match action {
             Action::Open(path) => self.open_repo(path),
             Action::Pick(pick) if !self.picking => {
@@ -1206,6 +1242,18 @@ impl RapidGit {
                     self.start(Job::CreatePr(pr));
                 }
             }
+            Action::ClosePr => {}
+            Action::ShowPr(number) => {
+                if let Some(open) = &mut self.open {
+                    open.pr_view = Some(number);
+                    open.shown = None;
+                    open.scroll_diff_to_top = true;
+                    self.search.stale = true;
+                    self.show_repos = false;
+                    self.request_show();
+                }
+            }
+            Action::MergePr { number, method, head } => self.start(Job::MergePr { number, method, head }),
             Action::CheckoutPr(number) => self.start(Job::CheckoutPr(number)),
             Action::Ignore(pattern) => self.start(Job::Ignore(pattern)),
             Action::ShowRepos(on) => {

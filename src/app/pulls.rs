@@ -1,17 +1,18 @@
 //! Pull requests : menu de la barre du haut et fenêtre de création.
 
 use eframe::egui::{
-    Align, Atom, Button, Color32, FontId, Layout, Margin, RichText, ScrollArea, TextEdit, Ui, containers::menu::MenuButton,
+    Align, Atom, Button, Color32, FontId, Frame, Label, Layout, Margin, Panel, RichText, ScrollArea, TextEdit, Ui, containers::menu::MenuButton,
     vec2,
 };
 
-use super::dialogs::{Choice, choices};
+use super::dialogs::{Choice, Dialog, choices};
 use super::icons::{Icon, icon};
-use super::theme::{Palette, palette, semibold};
-use super::widgets::{Look, count, one_line, picker};
+use super::theme::{Palette, medium, palette, semibold};
+use super::widgets::{Look, centered_message, count, header_button, icon_button, line_counts, one_line, picker};
 use super::{Action, Open, RapidGit};
-use crate::forge::{Checks, LIMIT, NewPr, Pr, Site};
+use crate::forge::{Checks, LIMIT, NewPr, Pr, PrDetails, Site};
 use crate::git::Operation;
+use crate::worker::Target;
 
 const MENU: f32 = 380.0;
 
@@ -88,6 +89,10 @@ impl RapidGit {
             };
             if let Some(pr) = prs.current() {
                 ui.label(RichText::new(&pr.title).font(semibold(14.0)));
+                if ui.button(format!("Lire la #{}", pr.number)).clicked() {
+                    actions.push(Action::ShowPr(pr.number));
+                    ui.close();
+                }
                 if ui.button(format!("Ouvrir la #{} sur GitHub", pr.number)).clicked() {
                     crate::system::open_url(&pr.url);
                     ui.close();
@@ -129,6 +134,83 @@ impl RapidGit {
     }
 }
 
+impl RapidGit {
+    /// Une PR lue dans l'application, à la place du diff.
+    pub(super) fn pr_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let p = palette(ui);
+        let idle = self.running.is_none();
+        let Some(open) = &self.open else { return };
+        let Some(number) = open.pr_view else { return };
+        let shown = open.shown.as_ref().filter(|(t, _)| *t == Target::Pr(number)).map(|(_, s)| s);
+        let current = matches!(&open.prs, Some(Ok(prs)) if prs.current == Some(number));
+        let calm = idle && open.status.operation == Operation::None;
+        Panel::top("entete-pr").frame(Frame::new().inner_margin(Margin::symmetric(20, 16))).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let pr = shown.and_then(|s| s.pr.as_deref());
+            let blocked = pr.and_then(|pr| pr.blocked());
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if icon_button(ui, Icon::Close, true, "Fermer la PR").clicked() {
+                    actions.push(Action::ClosePr);
+                }
+                if let Some(pr) = pr {
+                    if header_button(ui, Look::Primary, idle && blocked.is_none(), "Fusionner…").clicked() {
+                        actions.extend(ask_merge(pr));
+                    }
+                    if !current && header_button(ui, Look::Plain, calm, "Passer sur sa branche").clicked() {
+                        actions.push(Action::CheckoutPr(number));
+                    }
+                    if header_button(ui, Look::Plain, true, "GitHub").on_hover_text("Ouvrir la PR dans le navigateur").clicked() {
+                        crate::system::open_url(&pr.url);
+                    }
+                }
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    let title = pr.map_or_else(|| format!("PR #{number}"), |pr| pr.title.clone());
+                    ui.add(Label::new(RichText::new(title).font(semibold(18.0))).wrap().selectable(true));
+                });
+            });
+            let (Some(pr), Some(shown)) = (pr, shown) else { return };
+            if !pr.body.is_empty() {
+                ScrollArea::vertical().id_salt("description-pr").max_height(140.0).show(ui, |ui| {
+                    ui.add(Label::new(&pr.body).wrap().selectable(true));
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                let dim = |text: String| RichText::new(text).size(13.0).color(p.dim);
+                ui.label(dim(format!("#{number} par {}", pr.author)));
+                ui.label(dim(format!("{} vers {}", pr.branch, pr.base)));
+                if let Some((text, color)) = checks_text(pr.checks, p) {
+                    ui.label(RichText::new(text).font(medium(13.0)).color(color));
+                }
+                if shown.diff.message.is_none() {
+                    ui.label(dim(count(shown.diff.files.len(), "fichier")));
+                    line_counts(ui, shown.diff.added, shown.diff.removed);
+                }
+            });
+            if let Some(reason) = blocked {
+                ui.label(RichText::new(reason).size(13.0).color(p.amber));
+            }
+        });
+        if shown.is_none() {
+            centered_message(ui, "Lecture de la PR…", "");
+            return;
+        }
+        self.shown_diff(ui, actions);
+    }
+}
+
+fn ask_merge(pr: &PrDetails) -> Option<Action> {
+    Some(Action::Dialog(Dialog::MergePr {
+        number: pr.number,
+        title: pr.title.clone(),
+        base: pr.base.clone(),
+        head: pr.head.clone(),
+        method: *pr.methods.first()?,
+        methods: pr.methods.clone(),
+        checks: pr.checks,
+    }))
+}
+
 fn pr_row(ui: &mut Ui, pr: &Pr, idle: bool, actions: &mut Vec<Action>) {
     let p = palette(ui);
     let state = checks_text(pr.checks, p);
@@ -139,15 +221,19 @@ fn pr_row(ui: &mut Ui, pr: &Pr, idle: bool, actions: &mut Vec<Action>) {
     let title = one_line(ui, &pr.title, FontId::proportional(14.0), p.text, MENU - 110.0);
     let row = Button::selectable(false, (mark, RichText::new(format!("#{}", pr.number)).color(p.dim), title))
         .min_size(vec2(ui.available_width(), 0.0));
-    let r = ui.add_enabled(idle, row);
+    let r = ui.add(row);
     let draft = if pr.draft { ", brouillon" } else { "" };
     let state = state.map_or(String::new(), |(text, _)| format!("\n{text}"));
-    let r = r.on_hover_text(format!("{}\n{} par {}{draft}{state}\nClic : passer sur sa branche", pr.title, pr.branch, pr.author));
+    let r = r.on_hover_text(format!("{}\n{} par {}{draft}{state}\nClic : la lire", pr.title, pr.branch, pr.author));
     if r.clicked() {
-        actions.push(Action::CheckoutPr(pr.number));
+        actions.push(Action::ShowPr(pr.number));
         ui.close();
     }
     r.context_menu(|ui| {
+        if ui.add_enabled(idle, Button::new("Passer sur sa branche")).clicked() {
+            actions.push(Action::CheckoutPr(pr.number));
+            ui.close();
+        }
         if ui.button("Ouvrir sur GitHub").clicked() {
             crate::system::open_url(&pr.url);
             ui.close();

@@ -7,6 +7,7 @@ use super::pulls::new_pr;
 use super::theme::palette;
 use super::widgets::{Look, button, search_field};
 use super::{Action, RapidGit, op_name};
+use crate::forge::{Checks, Method};
 use crate::git::{Branch, Change, Entry, Take};
 
 pub enum Dialog {
@@ -21,6 +22,7 @@ pub enum Dialog {
     Take { entry: Entry, take: Take },
     Abort,
     DropStash { id: String, title: String },
+    MergePr { number: u32, title: String, base: String, head: String, methods: Vec<Method>, method: Method, checks: Checks },
     /// Son contenu est dans `RapidGit::clone`.
     Clone,
     /// Son contenu est dans `Open::pr_form`.
@@ -200,6 +202,37 @@ impl RapidGit {
                     match choices(ui, Look::Danger, true, label, "Annuler") {
                         Choice::Confirm => {
                             actions.push(Action::Take { entry: entry.clone(), take: *take });
+                            close = true;
+                        }
+                        Choice::Cancel => close = true,
+                        Choice::Wait => {}
+                    }
+                }
+                Dialog::MergePr { number, title, base, head, methods, method, checks } => {
+                    ui.heading(format!("Fusionner la PR #{number} ?"));
+                    ui.label(RichText::new(title.as_str()).color(p.dim));
+                    ui.add_space(6.0);
+                    ui.label(format!("Ses commits arrivent dans {base} sur GitHub, pour tous ceux qui utilisent le dépôt."));
+                    for choice in methods.iter() {
+                        let (label, hint) = match choice {
+                            Method::Merge => ("Commit de fusion", "Garde tous les commits et en ajoute un qui les réunit"),
+                            Method::Squash => ("Un seul commit", "Squash : réunit tous les commits de la PR en un seul"),
+                            Method::Rebase => ("Commits à la suite", "Rebase : rejoue chaque commit, sans commit de fusion"),
+                        };
+                        ui.radio_value(method, *choice, label).on_hover_text(hint);
+                    }
+                    match checks {
+                        Checks::Failed => {
+                            ui.colored_label(p.red, "La CI de cette PR est en échec.");
+                        }
+                        Checks::Running => {
+                            ui.colored_label(p.amber, "La CI de cette PR n'est pas terminée.");
+                        }
+                        Checks::None | Checks::Passed => {}
+                    }
+                    match choices(ui, Look::Primary, true, "Fusionner la PR", "Annuler") {
+                        Choice::Confirm => {
+                            actions.push(Action::MergePr { number: *number, method: *method, head: std::mem::take(head) });
                             close = true;
                         }
                         Choice::Cancel => close = true,

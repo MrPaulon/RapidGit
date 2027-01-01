@@ -4,6 +4,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
+use crate::diff::Diff;
 use crate::git::{Canceller, ErrorKind, GitError, Repo, Result, explain_local_error, hinted, run_command, tool};
 
 /// Nombre de PR lues, au plus.
@@ -145,6 +146,84 @@ impl Prs {
     }
 }
 
+/// Façon de fusionner une PR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+const DETAILS: &str = "state,isDraft,mergeable,mergeStateStatus,headRefOid,number,url,headRefName,baseRefName,author,statusCheckRollup,title,body";
+const DETAILS_QUERY: &str = r#"[.state, .isDraft, .mergeable, .mergeStateStatus, .headRefOid, .number, .url, .headRefName, .baseRefName, (.author.login // ""), ([.statusCheckRollup[]? | if .state then .state elif .status == "COMPLETED" then .conclusion else "PENDING" end] | join(",")), .title, .body] | map(tostring) | join("\u001f")"#;
+const METHODS: &str = "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed";
+const METHODS_QUERY: &str = "[.mergeCommitAllowed, .squashMergeAllowed, .rebaseMergeAllowed] | map(tostring) | join(\",\")";
+
+/// Une PR lue en entier, avant de la fusionner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrDetails {
+    pub number: u32,
+    pub url: String,
+    pub branch: String,
+    pub base: String,
+    pub author: String,
+    pub checks: Checks,
+    pub title: String,
+    pub body: String,
+    /// Dernier commit lu : c'est lui, et rien de plus récent, que l'on fusionne.
+    pub head: String,
+    /// Méthodes que le dépôt autorise.
+    pub methods: Vec<Method>,
+    state: String,
+    draft: bool,
+    mergeable: String,
+    merge_state: String,
+}
+
+impl PrDetails {
+    /// Pourquoi GitHub refuserait de la fusionner maintenant.
+    pub fn blocked(&self) -> Option<String> {
+        let base = &self.base;
+        Some(match (self.state.as_str(), self.mergeable.as_str(), self.merge_state.as_str()) {
+            ("MERGED", ..) => "Elle est déjà fusionnée.".to_owned(),
+            (state, ..) if state != "OPEN" => "Elle est fermée.".to_owned(),
+            _ if self.draft => "C'est encore un brouillon.".to_owned(),
+            (_, "CONFLICTING", _) => format!("Elle est en conflit avec {base} : fusionne d'abord {base} dans sa branche."),
+            (.., "BEHIND") => format!("Sa branche doit d'abord recevoir les derniers commits de {base}."),
+            (.., "BLOCKED") => "Les règles du dépôt la bloquent : relecture ou vérification manquante.".to_owned(),
+            _ if self.methods.is_empty() => "Ce dépôt n'autorise aucune façon de fusionner.".to_owned(),
+            _ => return None,
+        })
+    }
+}
+
+fn parse_details(out: &str, methods: &str) -> Option<PrDetails> {
+    let f: Vec<&str> = out.splitn(13, '\u{1f}').collect();
+    let [state, draft, mergeable, merge_state, head, number, url, branch, base, author, checks, title, body] = f[..] else {
+        return None;
+    };
+    Some(PrDetails {
+        number: number.parse().ok()?,
+        url: url.to_owned(),
+        branch: branch.to_owned(),
+        base: base.to_owned(),
+        author: author.to_owned(),
+        checks: Checks::of(checks),
+        title: title.to_owned(),
+        body: body.replace("\r\n", "\n").trim().to_owned(),
+        head: head.to_owned(),
+        methods: [Method::Merge, Method::Squash, Method::Rebase]
+            .into_iter()
+            .zip(methods.trim().split(','))
+            .filter_map(|(method, allowed)| (allowed == "true").then_some(method))
+            .collect(),
+        state: state.to_owned(),
+        draft: draft == "true",
+        mergeable: mergeable.to_owned(),
+        merge_state: merge_state.to_owned(),
+    })
+}
+
 /// Une PR à créer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NewPr {
@@ -235,6 +314,43 @@ impl Gh {
         Ok(Prs { open, current, base })
     }
 
+    /// Une PR et son diff.
+    pub fn read(&self, repo: &Repo, number: u32) -> Result<(PrDetails, Diff)> {
+        let id = number.to_string();
+        // Un `Canceller` ne suit qu'un processus : chaque lecture a le sien.
+        let run = |args: &[&str]| self.run(&repo.root, args, &Canceller::default());
+        let (details, methods, diff) = std::thread::scope(|s| {
+            let details = s.spawn(|| run(&["pr", "view", &id, "--json", DETAILS, "--jq", DETAILS_QUERY]));
+            let methods = s.spawn(|| run(&["repo", "view", "--json", METHODS, "--jq", METHODS_QUERY]));
+            let diff = run(&["pr", "diff", &id, "--color", "never"]);
+            (details.join(), methods.join(), diff)
+        });
+        let lost = || GitError::from("La lecture de la PR a échoué.");
+        let (details, methods) = (details.map_err(|_| lost())??, methods.map_err(|_| lost())??);
+        let details = parse_details(&details, &methods).ok_or_else(lost)?;
+        // GitHub ne fournit pas les diffs démesurés : la PR reste lisible sans.
+        let diff = diff.map_or_else(|e| Diff::message(e.message), |d| Diff::parse_multi(d.as_bytes()));
+        Ok((details, diff))
+    }
+
+    /// Fusionne la PR sur GitHub, si son dernier commit est toujours `head`.
+    pub fn merge(&self, repo: &Repo, number: u32, method: Method, head: &str, cancel: &Canceller) -> Result<()> {
+        let number = number.to_string();
+        let method = match method {
+            Method::Merge => "--merge",
+            Method::Squash => "--squash",
+            Method::Rebase => "--rebase",
+        };
+        self.run(&repo.root, &["pr", "merge", &number, method, "--match-head-commit", head], cancel)?;
+        // Avec une file de fusion, GitHub accepte mais fusionne plus tard.
+        match self.run(&repo.root, &["pr", "view", &number, "--json", "state", "--jq", ".state"], cancel) {
+            Ok(state) if state.trim() != "MERGED" => {
+                Err("GitHub a accepté la demande, mais la PR attend encore son tour ou ses vérifications.".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Passe sur la branche de la PR, en la récupérant au besoin.
     pub fn checkout(&self, repo: &Repo, number: u32, cancel: &Canceller) -> Result<()> {
         self.run(&repo.root, &["pr", "checkout", &number.to_string()], cancel).map(drop).map_err(explain_local_error)
@@ -261,6 +377,10 @@ fn explain(err: &str) -> GitError {
         hinted(ErrorKind::Other, "Ce dépôt a plusieurs dépôts distants. Dans un terminal, choisis le principal : « gh repo set-default ».", err)
     } else if has(&["error connecting to", "Could not resolve host", "dial tcp"]) {
         hinted(ErrorKind::Offline, "GitHub est injoignable. Vérifie ta connexion.", err)
+    } else if has(&["Head branch was modified", "head commit"]) {
+        hinted(ErrorKind::Other, "De nouveaux commits sont arrivés dans cette PR : relis-la avant de la fusionner.", err)
+    } else if has(&["not mergeable", "is not in a mergeable state"]) {
+        hinted(ErrorKind::Other, "GitHub refuse de fusionner cette PR : conflit, relecture ou vérification manquante.", err)
     } else if has(&["already exists"]) {
         hinted(ErrorKind::Other, "Une PR existe déjà pour cette branche.", err)
     } else if has(&["No commits between"]) {
@@ -297,6 +417,29 @@ mod tests {
             lab.new_request("essai#1"),
             "https://gitlab.exemple.org/a/b/c/-/merge_requests/new?merge_request%5Bsource_branch%5D=essai%231"
         );
+    }
+
+    #[test]
+    fn ce_qui_bloque_une_fusion() {
+        let read = |state: &str, draft: &str, mergeable: &str, merge_state: &str, methods: &str| {
+            let rest = "abc\u{1f}7\u{1f}url\u{1f}b\u{1f}main\u{1f}moi\u{1f}\u{1f}T\u{1f}un\u{1f}deux";
+            parse_details(&[state, draft, mergeable, merge_state, rest].join("\u{1f}"), methods).unwrap()
+        };
+        let pr = read("OPEN", "false", "MERGEABLE", "CLEAN", "true,false,true\n");
+        assert_eq!((pr.blocked(), &pr.methods[..]), (None, &[Method::Merge, Method::Rebase][..]));
+        assert_eq!((pr.head.as_str(), pr.body.as_str()), ("abc", "un\u{1f}deux"));
+        // Une vérification facultative en échec ne bloque pas.
+        assert_eq!(read("OPEN", "false", "MERGEABLE", "UNSTABLE", "true,true,true").blocked(), None);
+        for (pr, reason) in [
+            (read("MERGED", "false", "UNKNOWN", "UNKNOWN", "true,true,true"), "déjà fusionnée"),
+            (read("CLOSED", "false", "MERGEABLE", "CLEAN", "true,true,true"), "fermée"),
+            (read("OPEN", "true", "MERGEABLE", "DRAFT", "true,true,true"), "brouillon"),
+            (read("OPEN", "false", "CONFLICTING", "DIRTY", "true,true,true"), "conflit avec main"),
+            (read("OPEN", "false", "MERGEABLE", "BLOCKED", "true,true,true"), "règles"),
+            (read("OPEN", "false", "MERGEABLE", "CLEAN", "false,false,false"), "aucune façon"),
+        ] {
+            assert!(pr.blocked().unwrap().contains(reason), "{reason}");
+        }
     }
 
     #[test]

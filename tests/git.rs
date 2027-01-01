@@ -7,7 +7,7 @@ use std::process::Command;
 use rapidgit::conflict::Side;
 use rapidgit::diff::Kind;
 #[cfg(unix)]
-use rapidgit::forge::{Checks, Gh, NewPr};
+use rapidgit::forge::{Checks, Gh, Method, NewPr};
 use rapidgit::git::*;
 
 fn sh(dir: &Path, args: &[&str]) -> String {
@@ -989,4 +989,47 @@ fn historique_et_blame_d_un_fichier() {
     fs::remove_file(t.path().join("été.txt")).unwrap();
     assert_eq!(repo.blame(&path).unwrap().1.lines.len(), 4);
     assert!(repo.blame(&RepoPath(b"absent".to_vec())).is_err());
+}
+
+/// Un faux `gh`, là aussi : le vrai fusionnerait pour de bon.
+#[cfg(unix)]
+#[test]
+fn lire_et_fusionner_une_pr() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(&t.path().join("depot"));
+    let c = Canceller::default();
+    let script = r#"#!/bin/sh
+cd "$(dirname "$0")" && echo "$*" >> gh.log
+case "$1 $2 $5" in
+"pr view state") cat etat ;;
+"pr view "*) printf 'OPEN\037false\037MERGEABLE\037CLEAN\037abc123\0377\037https://github.com/a/b/pull/7\037idee\037main\037moi\037SUCCESS\037Une idée\037Ligne 1\nLigne 2\n' ;;
+"repo view "*) echo true,true,false ;;
+"pr diff "*) [ -f gros ] && { echo "diff exceeded the maximum" >&2; exit 1; }
+  printf 'diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-1\n+2\n' ;;
+"pr merge "*) [ -f bouge ] && { echo "GraphQL: Head branch was modified. Review and try the merge again." >&2; exit 1; }; exit 0 ;;
+esac
+"#;
+    let program = t.path().join("gh");
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let gh = Gh(program.into());
+
+    let (pr, diff) = gh.read(&repo, 7).unwrap();
+    assert_eq!((pr.number, pr.title.as_str(), pr.body.as_str()), (7, "Une idée", "Ligne 1\nLigne 2"));
+    assert_eq!((pr.checks, pr.blocked(), &pr.methods[..]), (Checks::Passed, None, &[Method::Merge, Method::Squash][..]));
+    assert_eq!((diff.files.len(), diff.added, diff.removed), (1, 1, 1));
+    fs::write(t.path().join("gros"), "").unwrap();
+    let (pr, diff) = gh.read(&repo, 7).unwrap();
+    assert!(diff.message.unwrap().contains("exceeded"));
+
+    let log = t.path().join("gh.log");
+    fs::remove_file(&log).unwrap();
+    fs::write(t.path().join("etat"), "MERGED\n").unwrap();
+    gh.merge(&repo, 7, Method::Squash, &pr.head, &c).unwrap();
+    assert_eq!(fs::read_to_string(&log).unwrap().lines().next(), Some("pr merge 7 --squash --match-head-commit abc123"));
+    fs::write(t.path().join("etat"), "OPEN\n").unwrap();
+    assert!(gh.merge(&repo, 7, Method::Merge, &pr.head, &c).unwrap_err().contains("attend encore"));
+    fs::write(t.path().join("bouge"), "").unwrap();
+    assert!(gh.merge(&repo, 7, Method::Merge, &pr.head, &c).unwrap_err().starts_with("De nouveaux commits"));
 }

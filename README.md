@@ -45,7 +45,8 @@ bureau (X11 ou Wayland, OpenGL, fontconfig, GTK 3).
 - fetch, pull, push, publication d'une nouvelle branche, push forcé protégé
   (`--force-with-lease --force-if-includes`), annulation, fetch automatique toutes les 10 minutes ;
 - **pull requests** GitHub : celle de la branche et l'état de sa CI, création,
-  passage sur la branche d'une autre. Il faut [GitHub CLI](https://cli.github.com)
+  lecture (description et diff), fusion, passage sur la branche d'une autre.
+  Commentaires et relectures restent sur GitHub. Il faut [GitHub CLI](https://cli.github.com)
   connecté (`gh auth login`) ; sans lui, et sur GitLab ou Bitbucket, la page de
   création s'ouvre dans le navigateur ;
 - **fusions** : fusionner une branche, régler chaque conflit dans l'application

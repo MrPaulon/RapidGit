@@ -10,7 +10,7 @@ use eframe::egui;
 
 use crate::conflict::Side;
 use crate::diff::Diff;
-use crate::forge::{Gh, Host, NewPr, Prs, RemoteRepo, Site};
+use crate::forge::{Gh, Host, Method, NewPr, PrDetails, Prs, RemoteRepo, Site};
 use crate::git::{self, Blame, Branch, Canceller, Commit, Entry, Fingerprint, GitError, Operation, Partial, Repo, RepoPath, Result, Scope, Stash, Status, Take};
 use crate::highlight;
 
@@ -54,6 +54,7 @@ pub enum Job {
     Merge(String),
     CreatePr(NewPr),
     CheckoutPr(u32),
+    MergePr { number: u32, method: Method, head: String },
     Resolve { entry: Entry, index: usize, expected: Vec<u8>, side: Side },
     Take { entry: Entry, take: Take },
     Ignore(String),
@@ -83,6 +84,7 @@ pub enum JobKind {
     Merge,
     CreatePr,
     CheckoutPr,
+    MergePr,
     Resolve,
     Take,
     Ignore,
@@ -127,6 +129,7 @@ impl JobKind {
             JobKind::Merge => "Fusion",
             JobKind::CreatePr => "Création de la PR",
             JobKind::CheckoutPr => "Récupération de la PR",
+            JobKind::MergePr => "Fusion de la PR",
             JobKind::Resolve => "Résolution du conflit",
             JobKind::Take => "Résolution du fichier",
             JobKind::Ignore => "Ajout au .gitignore",
@@ -157,6 +160,7 @@ impl JobKind {
             JobKind::Merge => "Branche fusionnée",
             JobKind::CreatePr => "PR créée",
             JobKind::CheckoutPr => "Branche de la PR récupérée",
+            JobKind::MergePr => "PR fusionnée",
             JobKind::Resolve => "Conflit réglé",
             JobKind::Take => "Fichier remplacé",
             JobKind::Ignore => "Ajouté au .gitignore",
@@ -189,6 +193,7 @@ impl Job {
             Job::Merge(_) => JobKind::Merge,
             Job::CreatePr(_) => JobKind::CreatePr,
             Job::CheckoutPr(_) => JobKind::CheckoutPr,
+            Job::MergePr { .. } => JobKind::MergePr,
             Job::Resolve { .. } => JobKind::Resolve,
             Job::Take { .. } => JobKind::Take,
             Job::Ignore(_) => JobKind::Ignore,
@@ -247,6 +252,7 @@ pub enum Target {
     Commit { id: String, path: Option<RepoPath> },
     Stash(String),
     Blame(RepoPath),
+    Pr(u32),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -254,9 +260,19 @@ pub struct Shown {
     pub message: String,
     pub diff: Diff,
     pub blame: Option<Blame>,
+    pub pr: Option<Box<PrDetails>>,
 }
 
 impl Shown {
+    fn colored(repo: &Repo, target: &Target, highlight: Option<bool>) -> Result<Shown> {
+        let mut shown = Shown::read(repo, target)?;
+        if let Some(dark) = highlight {
+            let name = if let Target::Blame(path) = target { path.display() } else { String::new() };
+            highlight::highlight(&mut shown.diff, &name, dark);
+        }
+        Ok(shown)
+    }
+
     fn read(repo: &Repo, target: &Target) -> Result<Shown> {
         Ok(match target {
             Target::Commit { id, path } => {
@@ -269,6 +285,10 @@ impl Shown {
             Target::Blame(path) => {
                 let (diff, blame) = repo.blame(path)?;
                 Shown { diff, blame: Some(blame), ..Default::default() }
+            }
+            Target::Pr(number) => {
+                let (pr, diff) = Gh::default().read(repo, *number)?;
+                Shown { diff, pr: Some(Box::new(pr)), ..Default::default() }
             }
             Target::Stash(id) => Shown { diff: repo.show_stash(id)?, ..Default::default() },
         })
@@ -375,11 +395,7 @@ impl Worker {
         let o = out.clone();
         std::thread::spawn(move || {
             while let Some(r) = latest(&show_rx) {
-                let mut result = Shown::read(&r.repo, &r.target);
-                if let (Ok(shown), Some(dark)) = (&mut result, r.highlight) {
-                    let name = if let Target::Blame(path) = &r.target { path.display() } else { String::new() };
-                    highlight::highlight(&mut shown.diff, &name, dark);
-                }
+                let result = Shown::colored(&r.repo, &r.target, r.highlight);
                 o.send(Event::Show { session: r.session, target: r.target, result });
             }
         });
@@ -414,6 +430,11 @@ impl Worker {
     }
 
     pub fn show(&self, session: u64, repo: &Repo, target: Target, highlight: Option<bool>) {
+        if let Target::Pr(_) = target {
+            // Le réseau peut être lent : les commits n'attendent pas derrière.
+            let repo = repo.clone();
+            return self.query(move || Event::Show { session, result: Shown::colored(&repo, &target, highlight), target });
+        }
         let _ = self.show_tx.send(ShowRequest { session, repo: repo.clone(), target, highlight });
     }
 
@@ -497,6 +518,14 @@ impl Worker {
                     Job::Merge(name) => repo.merge(&name),
                     Job::CreatePr(pr) => Gh::default().create(&repo, &pr, &cancel),
                     Job::CheckoutPr(number) => Gh::default().checkout(&repo, number, &cancel),
+                    Job::MergePr { number, method, head } => {
+                        let merged = Gh::default().merge(&repo, number, method, &head, &cancel);
+                        if merged.is_ok() {
+                            // Pour voir tout de suite les commits à tirer.
+                            let _ = repo.fetch(&cancel);
+                        }
+                        merged
+                    }
                     Job::Resolve { entry, index, expected, side } => repo.resolve(&entry, index, &expected, side),
                     Job::Take { entry, take } => repo.take(&entry, take),
                     Job::Ignore(pattern) => repo.ignore(&pattern),
