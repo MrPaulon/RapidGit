@@ -18,7 +18,7 @@ impl RapidGit {
     pub(super) fn main_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         self.update_search();
         match self.open.as_ref().map(|o| o.tab) {
-            Some(Tab::History) => self.commit_view(ui),
+            Some(Tab::History) => self.commit_view(ui, actions),
             Some(Tab::Changes) => self.changes_view(ui, actions),
             None => {}
         }

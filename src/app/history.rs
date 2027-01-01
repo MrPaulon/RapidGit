@@ -18,6 +18,7 @@ const COMMIT_ROW: f32 = 52.0;
 const TITLE_ROW: f32 = 32.0;
 const RAIL: f32 = 22.0;
 const TEXT_LEFT: f32 = 42.0;
+const UNDO_HINT: &str = "Les fichiers restent tels quels et le message redevient un brouillon";
 
 /// L'historique en deux groupes titrés : les commits à pousser, puis les autres.
 struct Groups {
@@ -63,6 +64,7 @@ impl Groups {
 impl RapidGit {
     pub(super) fn history_list(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = palette(ui);
+        let undoable = self.undoable().map(str::to_owned);
         let Some(open) = &mut self.open else { return };
         if open.history.is_empty() {
             let text = if open.status.unborn { "Aucun commit pour l'instant." } else { "Lecture de l'historique…" };
@@ -96,12 +98,17 @@ impl RapidGit {
                 ui.painter().galley(pos2(rect.left() + TEXT_LEFT, right.y), title, p.dim);
                 ui.painter().galley(right, n, p.dim);
             }
-            Row::Commit(i) => commit_row(ui, &open.history[i], rect, selected == Some(i), actions),
+            Row::Commit(i) => {
+                let c = &open.history[i];
+                let can_undo = undoable.as_ref() == Some(&c.id);
+                commit_row(ui, c, rect, (selected == Some(i), can_undo), actions);
+            }
         });
     }
 
-    pub(super) fn commit_view(&mut self, ui: &mut Ui) {
+    pub(super) fn commit_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = palette(ui);
+        let undoable = self.undoable().map(str::to_owned);
         let Some(open) = &mut self.open else { return };
         let Some((id, message, diff)) = &open.shown else {
             if open.commit_selected.is_some() {
@@ -120,6 +127,11 @@ impl RapidGit {
                 let copy = low_button(ui, Look::Plain, format!("Copier {short}"));
                 if copy.on_hover_text("Copier l'identifiant complet").clicked() {
                     ui.ctx().copy_text(id.clone());
+                }
+                if undoable.as_ref() == Some(id)
+                    && low_button(ui, Look::Plain, "Annuler ce commit").on_hover_text(UNDO_HINT).clicked()
+                {
+                    actions.push(Action::UndoCommit(id.clone()));
                 }
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.add(Label::new(RichText::new(summary).font(semibold(18.0))).wrap().selectable(true));
@@ -167,7 +179,7 @@ impl RapidGit {
     }
 }
 
-fn commit_row(ui: &mut Ui, c: &Commit, rect: Rect, selected: bool, actions: &mut Vec<Action>) {
+fn commit_row(ui: &mut Ui, c: &Commit, rect: Rect, (selected, can_undo): (bool, bool), actions: &mut Vec<Action>) {
     let p = palette(ui);
     let response = ui.interact(rect, ui.scope_id().with(&c.id), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, &c.summary));
@@ -204,6 +216,10 @@ fn commit_row(ui: &mut Ui, c: &Commit, rect: Rect, selected: bool, actions: &mut
     response.context_menu(|ui| {
         if ui.button("Copier l'identifiant").clicked() {
             ui.ctx().copy_text(c.id.clone());
+            ui.close();
+        }
+        if can_undo && ui.button("Annuler ce commit").on_hover_text(UNDO_HINT).clicked() {
+            actions.push(Action::UndoCommit(c.id.clone()));
             ui.close();
         }
     });

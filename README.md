@@ -32,7 +32,7 @@ bureau (X11 ou Wayland, OpenGL, fontconfig, GTK 3).
   dossier) ;
 - **branches** : changer, créer, supprimer, suivre une branche distante ;
 - **historique** : commits à pousser d'un côté, déjà poussés de l'autre, avec le
-  message et le diff de chacun ;
+  message et le diff de chacun ; annuler le dernier s'il n'est pas poussé ;
 - mettre de côté et réappliquer les changements (stash) ;
 - fetch, pull, push, publication d'une nouvelle branche, push forcé protégé
   (`--force-with-lease --force-if-includes`), annulation, fetch automatique toutes les 10 minutes ;

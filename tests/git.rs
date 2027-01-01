@@ -565,3 +565,23 @@ fn abandonner_une_fusion() {
     assert_eq!(sh(&a, &["rev-parse", "HEAD"]), head);
     assert!(ra.abort_merge().is_err());
 }
+
+#[test]
+fn annuler_le_dernier_commit() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, _) = pair(t.path());
+    let repo = Repo::open(&a).unwrap();
+    fs::write(a.join("f.txt"), "2\n").unwrap();
+    commit_all(&repo, "deuxième\n\ncorps");
+    let first = sh(&a, &["rev-parse", "HEAD~1"]);
+    assert!(repo.undo_commit(&first).is_err());
+
+    assert_eq!(repo.undo_commit(&sh(&a, &["rev-parse", "HEAD"])).unwrap(), "deuxième\n\ncorps");
+    assert_eq!(sh(&a, &["rev-parse", "HEAD"]), first);
+    assert_eq!(fs::read_to_string(a.join("f.txt")).unwrap(), "2\n");
+    assert_eq!(repo.status(false).unwrap().entries.len(), 1);
+
+    repo.undo_commit(&first).unwrap();
+    assert!(repo.status(false).unwrap().unborn);
+    assert_eq!(fs::read_to_string(a.join("f.txt")).unwrap(), "2\n");
+}

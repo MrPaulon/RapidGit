@@ -349,6 +349,7 @@ enum Action {
     Stash,
     StashPop,
     AbortMerge,
+    UndoCommit(String),
     Ignore(String),
     ShowRepos(bool),
     RefreshOverview,
@@ -601,6 +602,10 @@ impl RapidGit {
                                 // les regrouper respecte l'ordre de l'historique.
                                 log.sort_by_key(|c| !c.local_only);
                                 open.history = log;
+                                if !open.history.iter().any(|c| Some(&c.id) == open.commit_selected.as_ref()) {
+                                    open.commit_selected = None;
+                                    open.shown = None;
+                                }
                                 if open.commit_selected.is_none()
                                     && let Some(first) = open.history.first()
                                 {
@@ -620,6 +625,18 @@ impl RapidGit {
                         let draft = self.drafts.entry(open.repo.root.clone()).or_default();
                         draft.summary = summary.trim().to_owned();
                         draft.body = body.trim().to_owned();
+                    }
+                }
+                Event::Undone { session, message } if session == self.session => {
+                    if let Some(open) = &mut self.open {
+                        open.tab = Tab::Changes;
+                        self.search.stale = true;
+                        let draft = self.drafts.entry(open.repo.root.clone()).or_default();
+                        if draft.is_empty() {
+                            let (summary, body) = message.split_once('\n').unwrap_or((&message, ""));
+                            *draft = Draft { summary: summary.trim().to_owned(), body: body.trim().to_owned() };
+                            self.drafts_changed = Some(Instant::now());
+                        }
                     }
                 }
                 Event::Overview { path, result } => {
@@ -878,6 +895,7 @@ impl RapidGit {
             Action::Stash => self.start(Job::Stash),
             Action::StashPop => self.start(Job::StashPop),
             Action::AbortMerge => self.start(Job::AbortMerge),
+            Action::UndoCommit(id) => self.start(Job::UndoCommit(id)),
             Action::Ignore(pattern) => self.start(Job::Ignore(pattern)),
             Action::ShowRepos(on) => {
                 self.show_repos = on;
@@ -919,6 +937,13 @@ impl RapidGit {
                 self.request_show();
             }
         }
+    }
+
+    /// Le dernier commit, si on peut l'annuler sans réécrire ce qui est poussé.
+    fn undoable(&self) -> Option<&str> {
+        let open = self.open.as_ref()?;
+        let calm = self.running.is_none() && open.status.operation == Operation::None && !open.amend;
+        open.history.first().filter(|c| calm && c.local_only).map(|c| c.id.as_str())
     }
 
     fn commit(&mut self) {
@@ -1267,5 +1292,25 @@ mod tests {
         assert!(app.error.is_none());
         assert_eq!(open(&app).rows, [Row::File(0)]);
         assert_eq!(std::fs::read_to_string(t.path().join("b")).unwrap(), "2\n");
+    }
+
+    #[test]
+    fn annuler_le_dernier_commit_rend_son_message() {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = app(t.path());
+        std::fs::write(t.path().join("a"), "1\n").unwrap();
+        git(t.path(), &["add", "."]);
+        git(t.path(), &["commit", "-q", "-m", "ajout", "-m", "détail"]);
+        refresh(&mut app);
+        app.apply(Action::Tab(Tab::History));
+        wait(&mut app, |a| open(a).history.len() == 2);
+        let id = app.undoable().unwrap().to_owned();
+        app.apply(Action::UndoCommit(id));
+        wait(&mut app, |a| a.running.is_none() && !a.status_pending && open(a).history.len() == 1);
+        assert!(app.error.is_none());
+        assert_eq!(open(&app).tab, Tab::Changes);
+        assert_eq!(open(&app).status.entries.len(), 1);
+        assert_eq!(draft(&app), "ajout");
+        assert_eq!(app.drafts[&open(&app).repo.root].body, "détail");
     }
 }

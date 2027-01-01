@@ -691,6 +691,23 @@ impl Repo {
         Ok(trimmed(run(self.git(&["log", "-1", "--format=%B"]), None)?))
     }
 
+    /// Annule le dernier commit, s'il est bien `id`, en gardant ses changements
+    /// indexés. Renvoie son message.
+    pub fn undo_commit(&self, id: &str) -> Result<String> {
+        let line = trimmed(run(self.git(&["rev-list", "--parents", "-n1", "HEAD"]), None)?);
+        let commits: Vec<&str> = line.split(' ').collect();
+        if commits[0] != id {
+            return Err("Un autre commit a été créé depuis : rafraîchis (F5) et recommence.".into());
+        }
+        let message = self.last_message()?;
+        match commits[1..] {
+            [] => run(self.git(&["update-ref", "-d", "HEAD", id]), None)?,
+            [parent] => run(self.git(&["reset", "--soft", parent]), None)?,
+            _ => return Err("Le dernier commit est une fusion : l'annuler ici perdrait le lien avec l'autre branche.".into()),
+        };
+        Ok(message)
+    }
+
     /// Remet les fichiers dans l'état du dernier commit. Les fichiers nouveaux
     /// sont supprimés du disque.
     pub fn discard(&self, entries: &[Entry], unborn: bool) -> Result<()> {

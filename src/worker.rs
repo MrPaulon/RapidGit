@@ -42,6 +42,7 @@ pub enum Job {
     Stash,
     StashPop,
     AbortMerge,
+    UndoCommit(String),
     Ignore(String),
 }
 
@@ -60,6 +61,7 @@ pub enum JobKind {
     Stash,
     StashPop,
     AbortMerge,
+    UndoCommit,
     Ignore,
 }
 
@@ -83,6 +85,7 @@ impl JobKind {
             JobKind::Stash => "Mise de côté",
             JobKind::StashPop => "Réapplication",
             JobKind::AbortMerge => "Abandon de la fusion",
+            JobKind::UndoCommit => "Annulation du commit",
             JobKind::Ignore => "Ajout au .gitignore",
         }
     }
@@ -102,6 +105,7 @@ impl JobKind {
             JobKind::Stash => "Changements mis de côté",
             JobKind::StashPop => "Changements réappliqués",
             JobKind::AbortMerge => "Fusion abandonnée",
+            JobKind::UndoCommit => "Commit annulé, ses changements sont conservés",
             JobKind::Ignore => "Ajouté au .gitignore",
         })
     }
@@ -123,6 +127,7 @@ impl Job {
             Job::Stash => JobKind::Stash,
             Job::StashPop => JobKind::StashPop,
             Job::AbortMerge => JobKind::AbortMerge,
+            Job::UndoCommit(_) => JobKind::UndoCommit,
             Job::Ignore(_) => JobKind::Ignore,
         }
     }
@@ -140,6 +145,8 @@ pub enum Event {
     Log { session: u64, result: Result<Vec<Commit>> },
     Show { session: u64, id: String, result: Result<(String, Diff)> },
     LastMessage { session: u64, result: Result<String> },
+    /// Message du commit que l'on vient d'annuler.
+    Undone { session: u64, message: String },
     /// Résumé d'un dépôt récent, pour la vue d'ensemble.
     Overview { path: PathBuf, result: Result<Status> },
 }
@@ -344,6 +351,9 @@ impl Worker {
                     Job::Stash => repo.stash(),
                     Job::StashPop => repo.stash_pop(),
                     Job::AbortMerge => repo.abort_merge(),
+                    Job::UndoCommit(id) => {
+                        repo.undo_commit(&id).map(|message| out.send(Event::Undone { session, message }))
+                    }
                     Job::Ignore(pattern) => repo.ignore(&pattern),
                 },
             };
