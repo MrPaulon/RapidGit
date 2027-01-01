@@ -59,7 +59,7 @@ fn pair(tmp: &Path) -> (PathBuf, PathBuf) {
     assert_eq!(st.ahead_behind, None);
     repo.push(&Canceller::default(), &st).unwrap();
     assert_eq!(repo.status(false).unwrap().ahead_behind, Some((0, 0)));
-    sh(tmp, &["clone", "-q", "distant.git", "b"]);
+    sh(tmp, &["clone", "-q", "-c", "core.autocrlf=false", "distant.git", "b"]);
     let b = tmp.join("b");
     identity(&b);
     (a, b)
@@ -773,7 +773,7 @@ fn cloner_un_depot() {
     let source = t.path().join("distant.git").display().to_string();
     let dest = t.path().join("copie");
     clone(&source, &dest, &c).unwrap();
-    assert_eq!(fs::read_to_string(dest.join("f.txt")).unwrap(), "1\n");
+    assert_eq!(fs::read_to_string(dest.join("f.txt")).unwrap().trim_end(), "1");
     assert_eq!(Repo::open(&dest).unwrap().status(false).unwrap().ahead_behind, Some((0, 0)));
 
     assert!(clone(&source, &dest, &c).unwrap_err().contains("existe déjà"));

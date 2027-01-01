@@ -1458,6 +1458,7 @@ mod tests {
         git(dir, &["config", "user.name", "Test"]);
         git(dir, &["config", "user.email", "test@example.com"]);
         git(dir, &["config", "commit.gpgsign", "false"]);
+        git(dir, &["config", "core.autocrlf", "false"]);
         git(dir, &["commit", "-q", "--allow-empty", "-m", "base"]);
         let ctx = egui::Context::default();
         RapidGit {
