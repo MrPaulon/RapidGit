@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use rapidgit::conflict::Side;
 use rapidgit::diff::Kind;
 #[cfg(unix)]
 use rapidgit::forge::{Checks, Gh, NewPr};
@@ -206,7 +207,7 @@ fn conflit_de_pull_resolu_dans_l_app() {
 
     let st = rb.status(false).unwrap();
     assert_eq!((st.operation, st.entries[0].change), (Operation::Merge, Change::Conflicted));
-    assert!(rb.diff(&st.entries[0], false).unwrap().added > 0);
+    assert_eq!(rb.diff(&st.entries[0], false).unwrap().conflicts.len(), 1);
     assert!(rb.commit(&st.entries, true, "", "", st.operation).unwrap_err().contains("marqueurs"));
     fs::write(b.join("f.txt"), "les deux\n").unwrap();
     // Un fichier sans rapport reste en dehors du commit de fusion.
@@ -686,4 +687,69 @@ esac
 
     let missing = Gh(t.path().join("absent").into());
     assert_eq!(missing.list(&repo, &c).unwrap_err().kind, ErrorKind::Missing);
+}
+
+#[test]
+fn regler_les_conflits() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(t.path());
+    let write = |name: &str, text: &str| fs::write(t.path().join(name), text).unwrap();
+    let read = |name: &str| fs::read_to_string(t.path().join(name)).unwrap();
+    let middle = "x\n".repeat(20);
+    write("f.txt", &format!("0\n{middle}0\n"));
+    write("supprime.txt", "0\n");
+    commit_all(&repo, "départ");
+    repo.create_branch("autre").unwrap();
+    write("f.txt", &format!("là\n{middle}là\n"));
+    fs::remove_file(t.path().join("supprime.txt")).unwrap();
+    commit_all(&repo, "autre");
+    repo.switch("main", false).unwrap();
+    write("f.txt", &format!("ici\n{middle}ici\n"));
+    write("supprime.txt", "1\n");
+    commit_all(&repo, "ici");
+    assert_eq!(repo.merge("autre").unwrap_err().kind, ErrorKind::Conflict);
+
+    let entry = |name: &str| pick(&repo.status(false).unwrap(), &[name]).remove(0);
+    let diff = repo.diff(&entry("f.txt"), false).unwrap();
+    assert_eq!(diff.conflicts.len(), 2);
+    let lines: Vec<_> = diff.lines.iter().map(|l| (l.kind, l.new, diff.full_text(l))).collect();
+    assert_eq!(
+        lines[..5],
+        [
+            (Kind::Conflict, 0, "Conflit 1 sur 2"),
+            (Kind::Note, 0, "Version actuelle"),
+            (Kind::Ours, 2, "ici"),
+            (Kind::Note, 0, "Version entrante (autre)"),
+            (Kind::Theirs, 4, "là"),
+        ]
+    );
+    assert_eq!(lines[5], (Kind::Context, 6, "x"));
+    assert_eq!(lines[9], (Kind::Note, 0, "12 lignes sans conflit"));
+    assert_eq!(lines[13], (Kind::Context, 25, "x"));
+    assert_eq!(lines[14].0, Kind::Conflict);
+
+    let f = entry("f.txt");
+    repo.resolve(&f, 1, &diff.conflicts[1], Side::Theirs).unwrap();
+    assert!(repo.resolve(&f, 1, &diff.conflicts[1], Side::Ours).is_err());
+    repo.resolve(&f, 0, &diff.conflicts[0], Side::Both).unwrap();
+    assert_eq!(read("f.txt"), format!("ici\nlà\n{middle}là\n"));
+    assert!(!entry("f.txt").unresolved);
+
+    repo.take(&f, Take::Restart).unwrap();
+    assert!(entry("f.txt").unresolved);
+    repo.take(&f, Take::Theirs).unwrap();
+    assert_eq!(read("f.txt"), format!("là\n{middle}là\n"));
+    repo.take(&f, Take::Ours).unwrap();
+    assert_eq!(read("f.txt"), format!("ici\n{middle}ici\n"));
+
+    let gone = entry("supprime.txt");
+    assert!(repo.take(&gone, Take::Restart).is_err());
+    assert_eq!(read("supprime.txt"), "1\n");
+    repo.take(&gone, Take::Theirs).unwrap();
+    assert!(!t.path().join("supprime.txt").exists());
+    assert!(repo.take(&gone, Take::Ours).unwrap_err().contains("n'est plus en conflit"));
+    commit_all(&repo, "");
+    assert_eq!(repo.status(false).unwrap().operation, Operation::None);
+    assert_eq!(files_in_head(t.path()).trim(), "");
+    assert!(!sh(t.path(), &["ls-files"]).contains("supprime"));
 }

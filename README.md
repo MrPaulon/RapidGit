@@ -40,7 +40,8 @@ bureau (X11 ou Wayland, OpenGL, fontconfig, GTK 3).
   passage sur la branche d'une autre. Il faut [GitHub CLI](https://cli.github.com)
   connecté (`gh auth login`) ; sans lui, et sur GitLab ou Bitbucket, la page de
   création s'ouvre dans le navigateur ;
-- **fusions** : fusionner une branche, fichiers à corriger regroupés, commit de fusion une fois les
+- **fusions** : fusionner une branche, régler chaque conflit dans l'application
+  (version actuelle, entrante ou les deux), fichiers à corriger regroupés, commit de fusion une fois les
   conflits réglés, ou abandon de la fusion ;
 - en cas d'erreur, la suite logique est proposée : pull après un push refusé,
   stash quand des changements bloquent, etc. ;
@@ -73,6 +74,7 @@ terminal (pinentry-mac sous macOS, ou un agent déjà déverrouillé).
 | `src/highlight.rs` | Coloration syntaxique (syntect), hors du fil de l'interface |
 | `src/worker.rs` | Fils de travail, pour ne jamais bloquer l'interface |
 | `src/watch.rs` | Surveillance des fichiers du dépôt |
+| `src/conflict.rs` | Conflits d'un fichier : les repérer, garder un côté |
 | `src/forge.rs` | Pull requests, par GitHub CLI |
 | `src/config.rs` | Dépôts récents, brouillons, réglages |
 | `src/system.rs` | Ouvrir un fichier, l'afficher dans le gestionnaire de fichiers |

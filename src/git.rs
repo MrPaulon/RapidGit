@@ -9,6 +9,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
+use crate::conflict::{self, Side};
 use crate::diff::{Diff, human_size};
 use crate::forge::Host;
 
@@ -187,6 +188,15 @@ impl Status {
         let upstream = self.upstream.as_deref().filter(|u| u.split_once('/').is_some_and(|(_, b)| b == name));
         Some(if rest.starts_with(" of ") { upstream.unwrap_or(name) } else { name })
     }
+}
+
+/// Façon de régler un fichier en conflit d'un bloc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Take {
+    Ours,
+    Theirs,
+    /// Remet les conflits d'origine.
+    Restart,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -514,6 +524,12 @@ impl Repo {
                     .map(|b| Diff::from_new_file(&b))
                     .map_err(|e| format!("Lecture impossible : {e}").into()),
             };
+        }
+        if entry.unresolved
+            && let Ok(bytes) = std::fs::read(&disk)
+            && let Some(diff) = Diff::from_conflicts(&bytes)
+        {
+            return Ok(diff);
         }
         let mut cmd = self.git(&["diff", "HEAD", "--no-color", "--no-ext-diff", "--submodule=short", "-M", "--"]);
         cmd.env("GIT_OPTIONAL_LOCKS", "0");
@@ -898,6 +914,46 @@ impl Repo {
         Err(explain_local_error(failure(&out)))
     }
 
+    /// Règle le conflit `index` du fichier, si son texte est toujours `expected`.
+    pub fn resolve(&self, entry: &Entry, index: usize, expected: &[u8], side: Side) -> Result<()> {
+        let disk = self.root.join(entry.path.to_os());
+        let bytes = std::fs::read(&disk).map_err(|e| format!("Lecture impossible : {e}"))?;
+        let Some(resolved) = conflict::resolve(&bytes, index, expected, side) else {
+            return Err(format!("{} a changé entre-temps : relis le conflit et recommence.", entry.name).into());
+        };
+        std::fs::write(&disk, resolved).map_err(|e| format!("Écriture impossible : {e}").into())
+    }
+
+    /// Règle un fichier en conflit d'un bloc.
+    pub fn take(&self, entry: &Entry, take: Take) -> Result<()> {
+        let path = entry.path.to_os();
+        let (option, stage) = match take {
+            Take::Ours => ("--ours", " 2\t"),
+            Take::Theirs => ("--theirs", " 3\t"),
+            Take::Restart => ("--merge", ""),
+        };
+        let mut list = self.git(&["ls-files", "--unmerged", "-z", "--"]);
+        list.arg(&path);
+        let stages = String::from_utf8_lossy(&run(list, None)?).into_owned();
+        if stages.is_empty() {
+            return Err(format!("{} n'est plus en conflit.", entry.name).into());
+        }
+        let mut cmd = if stages.contains(stage) {
+            self.git(&["checkout", "--quiet", option, "--"])
+        } else {
+            // Ce côté a supprimé le fichier.
+            self.git(&["rm", "--quiet", "--force", "--"])
+        };
+        cmd.arg(&path);
+        run(cmd, None).map(drop).map_err(|e| {
+            if e.contains("does not have all necessary versions") || e.contains("does not have all three versions") {
+                hinted(ErrorKind::Other, "Un des côtés a supprimé ce fichier : garde l'une des deux versions.", &e)
+            } else {
+                e
+            }
+        })
+    }
+
     /// Revient à l'état d'avant la fusion. Les changements qui n'en font pas
     /// partie restent en place.
     pub fn abort_merge(&self) -> Result<()> {
@@ -1078,7 +1134,7 @@ impl Repo {
         if out.contains("CONFLICT") {
             return Err(GitError::new(
                 ErrorKind::Conflict,
-                "Le pull a créé des conflits. Corrige les fichiers marqués « ! » dans ton éditeur, puis committe la fusion.",
+                "Le pull a créé des conflits. Corrige les fichiers marqués « ! » puis committe la fusion.",
             ));
         }
         Err(explain_network_error(if err.is_empty() { out.trim() } else { &err }))

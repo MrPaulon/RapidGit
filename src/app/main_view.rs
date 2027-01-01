@@ -109,10 +109,13 @@ impl RapidGit {
                     self.search.focus = self.search.open;
                     self.search.stale = true;
                 }
-                if entry.change == Change::Conflicted && low_button(ui, Look::Primary, "Ouvrir dans l'éditeur").clicked() {
+                if entry.change == Change::Conflicted && low_button(ui, Look::Plain, "Ouvrir dans l'éditeur").clicked() {
                     crate::system::open(&open.repo.root.join(entry.path.to_os()));
                 }
-                let stats = open.diff.as_ref().map(|(_, d)| d).filter(|d| d.message.is_none());
+                let stats = open.diff.as_ref().map(|(_, d)| d).filter(|d| d.message.is_none() && d.conflicts.is_empty());
+                if let Some(n) = open.diff.as_ref().map(|(_, d)| d.conflicts.len()).filter(|&n| n > 0) {
+                    ui.label(RichText::new(count(n, "conflit")).font(medium(13.0)).color(p.red));
+                }
                 if let (Some(sel), Some(d)) = (partial, stats) {
                     if low_button(ui, Look::Plain, "Tout inclure").clicked() {
                         actions.push(Action::IncludeWhole(entry.path.clone()));
@@ -184,6 +187,8 @@ impl RapidGit {
             current_match: current.filter(|_| self.search.open),
         };
         match show_diff(ui, diff, &opts, p) {
+            Some(DiffClick::Resolve(index, side)) if idle => actions.push(Action::Resolve { index, side }),
+            Some(DiffClick::Resolve(..)) => {}
             Some(DiffClick::Line(i)) => actions.push(Action::ToggleLines(vec![i])),
             Some(DiffClick::Hunk(i)) => actions.push(Action::ToggleLines(diff.hunk_changes(i).collect())),
             None => {}

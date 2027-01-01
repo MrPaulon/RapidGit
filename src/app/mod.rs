@@ -19,10 +19,11 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Frame, Key, Margin, Panel, Ui};
 
 use crate::config::{self, Draft, Settings};
+use crate::conflict::Side;
 use crate::diff::{Diff, Kind};
 use crate::forge::{Checks, Host, NewPr, Prs};
 use crate::git::{
-    Branch, Canceller, Change, Commit, Entry, ErrorKind, GitError, Operation, Partial, Repo, RepoPath, Status,
+    Branch, Canceller, Change, Commit, Entry, ErrorKind, GitError, Operation, Partial, Repo, RepoPath, Status, Take,
     missing_from_merge,
 };
 use crate::watch::Watcher;
@@ -364,6 +365,9 @@ enum Action {
     Stash,
     StashPop,
     Merge(String),
+    /// Règle un conflit du fichier affiché.
+    Resolve { index: usize, side: Side },
+    Take { entry: Entry, take: Take },
     AbortMerge,
     UndoCommit(String),
     LoadPrs,
@@ -750,7 +754,7 @@ impl RapidGit {
             }
         }
         if let Some(open) = &self.open {
-            if open.history_loaded && !matches!(kind, JobKind::Ignore | JobKind::Discard | JobKind::Stash) {
+            if open.history_loaded && !matches!(kind, JobKind::Ignore | JobKind::Discard | JobKind::Stash | JobKind::Resolve | JobKind::Take) {
                 self.worker.log(self.session, &open.repo);
             }
             if matches!(kind, JobKind::Switch | JobKind::CreateBranch | JobKind::DeleteBranch | JobKind::Fetch | JobKind::Pull | JobKind::Merge | JobKind::CheckoutPr) {
@@ -966,6 +970,17 @@ impl RapidGit {
             Action::Stash => self.start(Job::Stash),
             Action::StashPop => self.start(Job::StashPop),
             Action::Merge(name) => self.start(Job::Merge(name)),
+            Action::Resolve { index, side } => {
+                let Some(open) = &self.open else { return };
+                let shown = open.diff.as_ref().filter(|(p, _)| Some(p) == open.selected.as_ref());
+                if let (Some(entry), Some((_, diff))) = (open.selected_entry(), shown)
+                    && let Some(expected) = diff.conflicts.get(index)
+                {
+                    let (entry, expected) = (entry.clone(), expected.clone());
+                    self.start(Job::Resolve { entry, index, expected, side });
+                }
+            }
+            Action::Take { entry, take } => self.start(Job::Take { entry, take }),
             Action::AbortMerge => self.start(Job::AbortMerge),
             Action::UndoCommit(id) => self.start(Job::UndoCommit(id)),
             Action::LoadPrs => self.load_prs(),

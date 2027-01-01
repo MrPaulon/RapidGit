@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use crate::conflict::Side;
 use crate::diff::Diff;
 use crate::forge::{Gh, Host, NewPr, Prs, Site};
-use crate::git::{Branch, Canceller, Commit, Entry, Fingerprint, GitError, Operation, Partial, Repo, RepoPath, Result, Status};
+use crate::git::{Branch, Canceller, Commit, Entry, Fingerprint, GitError, Operation, Partial, Repo, RepoPath, Result, Status, Take};
 use crate::highlight;
 
 /// Nombre de commits lus pour l'historique.
@@ -47,6 +48,8 @@ pub enum Job {
     Merge(String),
     CreatePr(NewPr),
     CheckoutPr(u32),
+    Resolve { entry: Entry, index: usize, expected: Vec<u8>, side: Side },
+    Take { entry: Entry, take: Take },
     Ignore(String),
 }
 
@@ -69,6 +72,8 @@ pub enum JobKind {
     Merge,
     CreatePr,
     CheckoutPr,
+    Resolve,
+    Take,
     Ignore,
 }
 
@@ -105,6 +110,8 @@ impl JobKind {
             JobKind::Merge => "Fusion",
             JobKind::CreatePr => "Création de la PR",
             JobKind::CheckoutPr => "Récupération de la PR",
+            JobKind::Resolve => "Résolution du conflit",
+            JobKind::Take => "Résolution du fichier",
             JobKind::Ignore => "Ajout au .gitignore",
         }
     }
@@ -128,6 +135,8 @@ impl JobKind {
             JobKind::Merge => "Branche fusionnée",
             JobKind::CreatePr => "PR créée",
             JobKind::CheckoutPr => "Branche de la PR récupérée",
+            JobKind::Resolve => "Conflit réglé",
+            JobKind::Take => "Fichier remplacé",
             JobKind::Ignore => "Ajouté au .gitignore",
         })
     }
@@ -153,6 +162,8 @@ impl Job {
             Job::Merge(_) => JobKind::Merge,
             Job::CreatePr(_) => JobKind::CreatePr,
             Job::CheckoutPr(_) => JobKind::CheckoutPr,
+            Job::Resolve { .. } => JobKind::Resolve,
+            Job::Take { .. } => JobKind::Take,
             Job::Ignore(_) => JobKind::Ignore,
         }
     }
@@ -403,6 +414,8 @@ impl Worker {
                     Job::Merge(name) => repo.merge(&name),
                     Job::CreatePr(pr) => Gh::default().create(&repo, &pr, &cancel),
                     Job::CheckoutPr(number) => Gh::default().checkout(&repo, number, &cancel),
+                    Job::Resolve { entry, index, expected, side } => repo.resolve(&entry, index, &expected, side),
+                    Job::Take { entry, take } => repo.take(&entry, take),
                     Job::Ignore(pattern) => repo.ignore(&pattern),
                 },
             };

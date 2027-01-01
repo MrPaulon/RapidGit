@@ -3,6 +3,8 @@
 
 use std::collections::HashSet;
 
+use crate::conflict;
+
 /// Au-delà, le défilement perd en précision (coordonnées f32) et personne ne lit.
 pub const MAX_LINES: usize = 400_000;
 /// Une ligne plus longue (fichier minifié) est coupée à l'affichage.
@@ -17,6 +19,10 @@ pub enum Kind {
     Note,
     /// Début d'un fichier, dans le diff d'un commit.
     File,
+    /// Début d'un conflit, puis les lignes de chaque côté.
+    Conflict,
+    Ours,
+    Theirs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +65,8 @@ pub struct Diff {
     /// Positions dans `lines` des débuts de bloc et de fichier.
     pub heads: Vec<usize>,
     pub files: Vec<FileHead>,
+    /// Texte exact de chaque conflit du fichier, dans l'ordre des lignes `Kind::Conflict`.
+    pub conflicts: Vec<Vec<u8>>,
     /// Plus longue ligne, en octets affichés (largeur de défilement).
     pub widest: usize,
     /// Fin des en-têtes (`diff --git`, `---`, `+++`) avant le premier bloc.
@@ -134,6 +142,69 @@ impl Diff {
         }
         diff.text = text;
         diff
+    }
+
+    /// Les conflits d'un fichier, avec quelques lignes autour. `None` s'il n'en a pas.
+    pub fn from_conflicts(bytes: &[u8]) -> Option<Self> {
+        const AROUND: usize = 4;
+        let conflicts = conflict::find(bytes);
+        if conflicts.is_empty() || is_binary(bytes) {
+            return None;
+        }
+        let mut diff = Diff::default();
+        let mut text = String::new();
+        let mut add = |diff: &mut Diff, kind, n: usize, line: &str| {
+            let start = text.len();
+            text.push_str(line);
+            diff.push(kind, 0, n as u32, start, text.len());
+        };
+        let numbered = |range: std::ops::Range<usize>, first: usize| {
+            let part = String::from_utf8_lossy(&bytes[range]).into_owned();
+            let lines: Vec<String> = line_spans(&part).map(|(a, b)| part[a..b].to_owned()).collect();
+            (first..).zip(lines).collect::<Vec<_>>()
+        };
+        let newlines = |range: std::ops::Range<usize>| bytes[range].iter().filter(|&&b| b == b'\n').count();
+        let total = conflicts.len();
+        let (mut at, mut line) = (0, 1);
+        for i in 0..=total {
+            let end = conflicts.get(i).map_or(bytes.len(), |c| c.whole.start);
+            let between = numbered(at..end, line);
+            let (before, after) = (if i > 0 { AROUND } else { 0 }, if i < total { AROUND } else { 0 });
+            let hidden = between.len().saturating_sub(before + after);
+            for (k, (n, l)) in between.iter().enumerate() {
+                if k < before || k >= before + hidden {
+                    add(&mut diff, Kind::Context, *n, l);
+                } else if k == before && i > 0 && i < total {
+                    let s = if hidden > 1 { "s" } else { "" };
+                    add(&mut diff, Kind::Note, 0, &format!("{hidden} ligne{s} sans conflit"));
+                }
+            }
+            line += newlines(at..end);
+            let Some(c) = conflicts.get(i) else { break };
+            add(&mut diff, Kind::Conflict, 0, &format!("Conflit {} sur {total}", i + 1));
+            let label = match c.label.split_once(' ').map_or(c.label.as_str(), |(first, _)| first) {
+                id if id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()) => &id[..7],
+                _ => c.label.as_str(),
+            };
+            let label = if label.is_empty() { String::new() } else { format!(" ({label})") };
+            let sides = [
+                (Kind::Ours, &c.ours, "Version actuelle".to_owned()),
+                (Kind::Theirs, &c.theirs, format!("Version entrante{label}")),
+            ];
+            for (kind, range, title) in sides {
+                let first = line + newlines(c.whole.start..range.start);
+                let empty = if range.is_empty() { " : ces lignes sont supprimées" } else { "" };
+                add(&mut diff, Kind::Note, 0, &format!("{title}{empty}"));
+                for (n, l) in numbered(range.clone(), first) {
+                    add(&mut diff, kind, n, &l);
+                }
+            }
+            line += newlines(c.whole.clone());
+            at = c.whole.end;
+            diff.conflicts.push(bytes[c.whole.clone()].to_vec());
+        }
+        diff.text = text;
+        Some(diff)
     }
 
     /// Analyse la sortie de `git diff` pour un seul fichier.
@@ -244,7 +315,7 @@ impl Diff {
                 self.heads.push(line);
                 self.files.push(FileHead { line, added: 0, removed: 0 });
             }
-            (Kind::Hunk, _) => self.heads.push(line),
+            (Kind::Hunk | Kind::Conflict, _) => self.heads.push(line),
             (Kind::Added, Some(file)) => file.added += 1,
             (Kind::Removed, Some(file)) => file.removed += 1,
             _ => {}
@@ -346,7 +417,7 @@ impl Diff {
                         i += 1;
                         continue;
                     }
-                    Kind::Hunk | Kind::File => None,
+                    Kind::Hunk | Kind::File | Kind::Conflict | Kind::Ours | Kind::Theirs => None,
                 };
                 last_kept = emitted.is_some();
                 if let Some((marker, o, n)) = emitted {

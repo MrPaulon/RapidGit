@@ -6,7 +6,7 @@ use super::pulls::new_pr;
 use super::theme::palette;
 use super::widgets::{Look, button, search_field};
 use super::{Action, RapidGit};
-use crate::git::{Branch, Change, Entry};
+use crate::git::{Branch, Change, Entry, Take};
 
 pub enum Dialog {
     Discard(Vec<Entry>),
@@ -15,6 +15,7 @@ pub enum Dialog {
     ForcePush,
     /// Choix de la branche à fusionner dans l'actuelle.
     Merge { filter: String, name: Option<String> },
+    Take { entry: Entry, take: Take },
     AbortMerge,
     /// Son contenu est dans `Open::pr_form`.
     NewPr,
@@ -169,6 +170,26 @@ impl RapidGit {
                     Some(form) => close = new_pr(ui, &branch, form, actions),
                     None => close = true,
                 },
+                Dialog::Take { entry, take } => {
+                    let (title, detail, label) = match take {
+                        Take::Ours => ("Garder la version actuelle ?", "Tout ce que l'autre version change dans ce fichier est écarté.", "Garder l'actuelle"),
+                        Take::Theirs => ("Garder la version entrante ?", "Tout ce que la version actuelle change dans ce fichier est écarté.", "Garder l'entrante"),
+                        Take::Restart => ("Recommencer ce fichier ?", "Les conflits d'origine reviennent.", "Recommencer"),
+                    };
+                    ui.heading(title);
+                    ui.label(RichText::new(&entry.name).color(p.dim));
+                    ui.add_space(6.0);
+                    ui.label(detail);
+                    ui.label(RichText::new("Les corrections déjà faites dans ce fichier seront perdues.").color(p.dim));
+                    match choices(ui, Look::Danger, true, label, "Annuler") {
+                        Choice::Confirm => {
+                            actions.push(Action::Take { entry: entry.clone(), take: *take });
+                            close = true;
+                        }
+                        Choice::Cancel => close = true,
+                        Choice::Wait => {}
+                    }
+                }
                 Dialog::AbortMerge => {
                     ui.heading("Abandonner la fusion ?");
                     ui.add_space(6.0);

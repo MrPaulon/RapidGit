@@ -302,8 +302,8 @@ impl RapidGit {
         let detail = match status.unresolved() {
             _ if !merging => "Termine-le dans le terminal.".to_owned(),
             0 => "Tu peux la terminer.".to_owned(),
-            1 => "1 fichier reste à corriger dans ton éditeur.".to_owned(),
-            n => format!("{n} fichiers restent à corriger dans ton éditeur."),
+            1 => "1 fichier reste à corriger.".to_owned(),
+            n => format!("{n} fichiers restent à corriger."),
         };
         let idle = self.running.is_none();
         Panel::top("operation").frame(frame(p.hunk_bg)).show(ui, |ui| {

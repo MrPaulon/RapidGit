@@ -59,7 +59,7 @@ pub fn highlight(diff: &mut Diff, path: &str, dark: bool) {
                 out.push(Vec::new());
                 continue;
             }
-            Kind::Hunk => {
+            Kind::Hunk | Kind::Conflict => {
                 seen_hunk = true;
                 // Chaque bloc repart de zéro : on ne voit pas ce qui précède.
                 states = syntax.map(|s| (HighlightLines::new(s, theme), HighlightLines::new(s, theme)));
@@ -87,8 +87,8 @@ pub fn highlight(diff: &mut Diff, path: &str, dark: bool) {
         }
         let input = format!("{text}\n");
         let ranges = match line.kind {
-            Kind::Removed => old.highlight_line(&input, &a.syntaxes),
-            Kind::Added => new.highlight_line(&input, &a.syntaxes),
+            Kind::Removed | Kind::Ours => old.highlight_line(&input, &a.syntaxes),
+            Kind::Added | Kind::Theirs => new.highlight_line(&input, &a.syntaxes),
             _ => {
                 let _ = old.highlight_line(&input, &a.syntaxes);
                 new.highlight_line(&input, &a.syntaxes)

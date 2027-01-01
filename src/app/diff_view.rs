@@ -7,7 +7,8 @@ use eframe::egui::{
 };
 
 use super::theme::{Palette, semibold};
-use super::widgets::{Check, paint_check, split_path, uneven_rows};
+use super::widgets::{Check, Look, low_button, paint_check, split_path, uneven_rows};
+use crate::conflict::Side;
 use crate::diff::{Diff, Kind, Line};
 
 const LINE: f32 = 21.0;
@@ -25,7 +26,7 @@ fn row_tops(diff: &Diff) -> impl Fn(usize) -> f32 {
         .map(|&i| {
             extra += match diff.lines[i].kind {
                 Kind::File if i > 0 => FILE_GAP + FILE - LINE,
-                Kind::File => FILE - LINE,
+                Kind::File | Kind::Conflict => FILE - LINE,
                 _ => HUNK - LINE,
             };
             (i, extra)
@@ -51,6 +52,8 @@ pub struct DiffOptions<'a> {
 pub enum DiffClick {
     Line(usize),
     Hunk(usize),
+    /// Conflit à régler, par son rang dans le fichier.
+    Resolve(usize, Side),
 }
 
 /// Positions de `needle` (minuscules ASCII) dans `hay`, sans tenir compte de la casse ASCII.
@@ -181,6 +184,9 @@ pub fn show_diff(ui: &mut Ui, diff: &Diff, opts: &DiffOptions, p: &Palette) -> O
             Kind::Removed => (p.del_bg, "−", p.red),
             Kind::Hunk => (p.hunk_bg, "", p.dim),
             Kind::File => (p.panel, "", p.text),
+            Kind::Conflict => (p.hunk_bg, "", p.text),
+            Kind::Ours => (p.select, "", p.text),
+            Kind::Theirs => (p.add_bg, "", p.text),
             Kind::Note | Kind::Context => (p.bg, "", p.dim),
         };
         if excluded {
@@ -201,16 +207,17 @@ pub fn show_diff(ui: &mut Ui, diff: &Diff, opts: &DiffOptions, p: &Palette) -> O
         let (emph_bg, tokens) = match line.kind {
             Kind::Added if !excluded => (p.add_emph, diff.tokens(idx)),
             Kind::Removed if !excluded => (p.del_emph, diff.tokens(idx)),
-            Kind::Context => (Color32::TRANSPARENT, diff.tokens(idx)),
+            Kind::Context | Kind::Ours | Kind::Theirs => (Color32::TRANSPARENT, diff.tokens(idx)),
             _ => (Color32::TRANSPARENT, &[][..]),
         };
         let head = line.kind == Kind::File;
         let dir = if head { split_path(text).0.len() } else { 0 };
-        let line_font = if head { semibold(14.0) } else { font.clone() };
+        let line_font = if head || line.kind == Kind::Conflict { semibold(14.0) } else { font.clone() };
         let style = Style { font: line_font, dir: (dir, p.dim), base, emph_bg, search_bg: p.search, tokens };
         let galley = ui.painter().layout_job(line_job(text, line, opts.search, &style));
         let (x, from) = match line.kind {
             Kind::File => (clip.left() + 16.0, 0.0),
+            Kind::Conflict => (clip.left() + 16.0, 0.0),
             Kind::Hunk => (clip.left() + if opts.excluded.is_some() { SELECT + 14.0 } else { 16.0 }, 0.0),
             _ => (left + text_x, gutter + 20.0),
         };
@@ -231,6 +238,24 @@ pub fn show_diff(ui: &mut Ui, diff: &Diff, opts: &DiffOptions, p: &Palette) -> O
                     x = ui.painter().text(at, Align2::LEFT_CENTER, format!("{sign}{n}"), font.clone(), color).right() + 10.0;
                 }
             }
+            return;
+        }
+        if line.kind == Kind::Conflict {
+            let index = diff.lines[..idx].iter().filter(|l| l.kind == Kind::Conflict).count();
+            let zone = Rect::from_x_y_ranges(clip.left() + 16.0 + width + 12.0..=clip.right() - 12.0, rect.y_range());
+            let builder = egui::UiBuilder::new().id_salt(("conflit", idx)).max_rect(zone);
+            ui.scope_builder(builder.layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for (side, label) in [
+                    (Side::Both, "Garder les deux"),
+                    (Side::Theirs, "Garder l'entrante"),
+                    (Side::Ours, "Garder l'actuelle"),
+                ] {
+                    if low_button(ui, Look::Plain, label).clicked() {
+                        clicked = Some(DiffClick::Resolve(index, side));
+                    }
+                }
+            });
             return;
         }
         // La marge des numéros reste en place pendant le défilement horizontal.

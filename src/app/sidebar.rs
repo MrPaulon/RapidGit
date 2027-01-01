@@ -5,13 +5,14 @@ use eframe::egui::{
     Sense, TextEdit, Ui, WidgetInfo, pos2, vec2,
 };
 
+use super::dialogs::Dialog;
 use super::theme::{medium, palette, semibold};
 use super::widgets::{
     Check, Look, change_mark, checkbox, count, dots_menu, file_label, hover_name, one_line,
     search_field, wide_button,
 };
 use super::{Action, MANY_UNTRACKED, Open, ROW, RapidGit, Row, Tab};
-use crate::git::{Entry, IgnoreKind, Operation, ignore_pattern};
+use crate::git::{Change, Entry, IgnoreKind, Operation, Take, ignore_pattern};
 use crate::worker::JobKind;
 
 const FILTER_MARGIN: Margin = Margin { left: 14, right: 14, top: 12, bottom: 4 };
@@ -341,6 +342,19 @@ pub(super) fn file_menu(ui: &mut Ui, open: &Open, entry: &Entry, idle: bool, act
                     actions.push(Action::Ignore(pattern));
                     ui.close();
                 }
+            }
+        }
+    }
+    if entry.change == Change::Conflicted {
+        ui.separator();
+        for (take, label) in [
+            (Take::Ours, "Garder tout le fichier actuel…"),
+            (Take::Theirs, "Garder tout le fichier entrant…"),
+            (Take::Restart, "Remettre les conflits d'origine…"),
+        ] {
+            if ui.add_enabled(idle, Button::new(label)).clicked() {
+                actions.push(Action::Dialog(Dialog::Take { entry: entry.clone(), take }));
+                ui.close();
             }
         }
     }
