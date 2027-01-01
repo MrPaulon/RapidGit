@@ -20,6 +20,7 @@ pub enum Dialog {
     Merge { filter: String, name: Option<String> },
     Take { entry: Entry, take: Take },
     Abort,
+    DropStash { id: String, title: String },
     /// Son contenu est dans `RapidGit::clone`.
     Clone,
     /// Son contenu est dans `Open::pr_form`.
@@ -199,6 +200,20 @@ impl RapidGit {
                     match choices(ui, Look::Danger, true, label, "Annuler") {
                         Choice::Confirm => {
                             actions.push(Action::Take { entry: entry.clone(), take: *take });
+                            close = true;
+                        }
+                        Choice::Cancel => close = true,
+                        Choice::Wait => {}
+                    }
+                }
+                Dialog::DropStash { id, title } => {
+                    ui.heading("Supprimer ces changements ?");
+                    ui.label(RichText::new(title.as_str()).color(p.dim));
+                    ui.add_space(6.0);
+                    ui.label("Ils ne seront pas réappliqués, et tu ne pourras plus les retrouver ici.");
+                    match choices(ui, Look::Danger, true, "Supprimer", "Garder") {
+                        Choice::Confirm => {
+                            actions.push(Action::StashDrop(std::mem::take(id)));
                             close = true;
                         }
                         Choice::Cancel => close = true,

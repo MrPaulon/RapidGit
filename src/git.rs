@@ -242,6 +242,16 @@ pub struct Commit {
     pub tags: Vec<String>,
 }
 
+/// Des changements mis de côté.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stash {
+    pub id: String,
+    /// Secondes depuis 1970.
+    pub time: i64,
+    pub date: String,
+    pub title: String,
+}
+
 /// Un fichier à committer en partie : son diff complet et les lignes gardées.
 #[derive(Clone, Debug)]
 pub struct Partial {
@@ -1121,16 +1131,75 @@ impl Repo {
         run(self.stash_command(&["push", "--include-untracked", "--quiet"]), None).map(drop)
     }
 
-    pub fn stash_pop(&self) -> Result<()> {
+    pub fn stashes(&self) -> Result<Vec<Stash>> {
+        let format = "--format=%H%x1f%at%x1f%ad%x1f%gs";
+        let out = run(self.stash_command(&["list", "-z", "--date=format-local:%Y-%m-%d %H:%M", format]), None)?;
+        Ok(String::from_utf8_lossy(&out)
+            .split('\0')
+            .filter_map(|rec| {
+                let [id, time, date, text] = rec.trim_start_matches('\n').splitn(4, '\x1f').collect::<Vec<_>>()[..] else {
+                    return None;
+                };
+                Some(Stash {
+                    id: id.to_owned(),
+                    time: time.parse().unwrap_or(0),
+                    date: date.to_owned(),
+                    title: stash_title(text),
+                })
+            })
+            .collect())
+    }
+
+    /// `stash@{n}` : le rang change dès qu'un autre stash arrive ou part, pas `id`.
+    fn stash_ref(&self, id: &str) -> Result<String> {
+        let out = trimmed(run(self.stash_command(&["list", "--format=%H"]), None)?);
+        match out.lines().position(|l| l == id) {
+            Some(n) => Ok(format!("stash@{{{n}}}")),
+            None => Err("Ces changements ne sont plus mis de côté.".into()),
+        }
+    }
+
+    /// Contenu d'un stash, avec les fichiers non suivis qu'il a rangés.
+    pub fn show_stash(&self, id: &str) -> Result<Diff> {
+        let options = ["--no-color", "--no-ext-diff", "-M"];
+        let mut cmd = self.git(&["-c", "core.quotepath=off", "diff"]);
+        cmd.args(options).args([&format!("{id}^1"), id, "--"]);
+        let untracked = format!("{id}^3");
+        let mut parts = vec![cmd];
+        if run(self.git(&["rev-parse", "--verify", "--quiet", &untracked]), None).is_ok() {
+            let mut cmd = self.git(&["-c", "core.quotepath=off", "show", "--format="]);
+            cmd.args(options).args([&untracked, "--"]);
+            parts.push(cmd);
+        }
+        let mut all = Vec::new();
+        for cmd in parts {
+            match read_limited(cmd)? {
+                Some(out) => all.extend(out),
+                None => return Ok(Diff::message("Changements trop gros pour être affichés.")),
+            }
+        }
+        Ok(Diff::parse_multi(&all))
+    }
+
+    pub fn stash_drop(&self, id: &str) -> Result<()> {
+        let stash = self.stash_ref(id)?;
+        run(self.stash_command(&["drop", "--quiet", &stash]), None).map(drop)
+    }
+
+    /// Réapplique le stash `id`, ou le dernier, puis le retire de la liste.
+    pub fn stash_pop(&self, id: Option<&str>) -> Result<()> {
+        let stash = id.map(|id| self.stash_ref(id)).transpose()?;
         // Sans `--quiet`, qui masquerait les lignes « CONFLICT ».
-        let out = output(self.stash_command(&["pop"]), None)?;
+        let mut cmd = self.stash_command(&["pop"]);
+        cmd.args(stash);
+        let out = output(cmd, None)?;
         if out.status.success() {
             return Ok(());
         }
         if String::from_utf8_lossy(&out.stdout).contains("CONFLICT") {
             return Err(GitError::new(
                 ErrorKind::Conflict,
-                "Les changements mis de côté entrent en conflit. Corrige les fichiers marqués « ! » : le stash est conservé, supprime-le ensuite avec « git stash drop ».",
+                "Les changements mis de côté entrent en conflit. Corrige les fichiers marqués « ! » : le stash est conservé, supprime-le ensuite dans l'onglet « De côté ».",
             ));
         }
         let e = failure(&out);
@@ -1460,6 +1529,18 @@ fn nul_list<'a>(paths: impl Iterator<Item = &'a RepoPath>) -> Vec<u8> {
         out.push(0);
     }
     out
+}
+
+/// « WIP on main: 1a2b3c4 sujet » ou « On main: message ».
+fn stash_title(text: &str) -> String {
+    if let Some((branch, last)) = text.strip_prefix("WIP on ").and_then(|t| t.split_once(": ")) {
+        let subject = last.split_once(' ').map_or(last, |(_, s)| s);
+        return format!("Sur {branch}, après « {subject} »");
+    }
+    match text.strip_prefix("On ").and_then(|t| t.split_once(": ")) {
+        Some((_, message)) => message.to_owned(),
+        None => text.to_owned(),
+    }
 }
 
 /// Analyse `git status --porcelain=v2 -z --branch`.

@@ -9,6 +9,7 @@ mod main_view;
 mod pulls;
 mod repos;
 mod sidebar;
+mod stash;
 mod theme;
 mod top_bar;
 mod widgets;
@@ -24,11 +25,11 @@ use crate::conflict::Side;
 use crate::diff::{Diff, Kind};
 use crate::forge::{Checks, Host, NewPr, Prs};
 use crate::git::{
-    Branch, Canceller, Change, Commit, Entry, ErrorKind, GitError, Operation, Partial, Repo, RepoPath, Scope, Status, Take,
+    Branch, Canceller, Change, Commit, Entry, ErrorKind, GitError, Operation, Partial, Repo, RepoPath, Scope, Stash, Status, Take,
     missing_from_merge,
 };
 use crate::watch::Watcher;
-use crate::worker::{CommitRequest, Event, Job, JobKind, Pick, Worker};
+use crate::worker::{CommitRequest, Event, Job, JobKind, Pick, Shown, Target, Worker};
 use clone::CloneForm;
 use dialogs::Dialog;
 use theme::{apply_theme, palette};
@@ -53,6 +54,7 @@ const MANY_UNTRACKED: usize = 1000;
 enum Tab {
     Changes,
     History,
+    Stash,
 }
 
 /// Groupes de fichiers pendant une fusion ou un conflit, dans l'ordre affiché.
@@ -161,8 +163,10 @@ struct Open {
     history_loaded: bool,
     history_read: bool,
     commit_selected: Option<String>,
-    /// Commit affiché : identifiant, message, diff.
-    shown: Option<(String, String, Diff)>,
+    stashes: Vec<Stash>,
+    stash_selected: Option<String>,
+    /// Le commit ou le stash lu en dernier.
+    shown: Option<(Target, Shown)>,
     scroll_commit_to_selected: bool,
     amend: bool,
     /// Brouillon mis de côté pendant la modification du dernier commit.
@@ -203,6 +207,8 @@ impl Open {
             history_loaded: false,
             history_read: false,
             commit_selected: None,
+            stashes: Vec::new(),
+            stash_selected: None,
             shown: None,
             scroll_commit_to_selected: false,
             amend: false,
@@ -347,7 +353,18 @@ impl Open {
     fn current_diff(&self) -> Option<&Diff> {
         match self.tab {
             Tab::Changes => self.diff.as_ref().filter(|(p, _)| Some(p) == self.selected.as_ref()).map(|(_, d)| d),
-            Tab::History => self.shown.as_ref().map(|(_, _, d)| d),
+            Tab::History | Tab::Stash => {
+                self.shown.as_ref().filter(|(t, _)| Some(t) == self.target().as_ref()).map(|(_, s)| &s.diff)
+            }
+        }
+    }
+
+    /// Ce que la zone centrale doit montrer, hors changements en cours.
+    fn target(&self) -> Option<Target> {
+        match self.tab {
+            Tab::Changes => None,
+            Tab::History => self.commit_selected.clone().map(Target::Commit),
+            Tab::Stash => self.stash_selected.clone().map(Target::Stash),
         }
     }
 }
@@ -383,7 +400,9 @@ enum Action {
     DeleteBranch { name: String, force: bool },
     LoadBranches,
     Stash,
-    StashPop,
+    StashPop(Option<String>),
+    StashDrop(String),
+    SelectStash(String),
     Merge(String),
     /// Règle un conflit du fichier affiché.
     Resolve { index: usize, side: Side },
@@ -523,9 +542,24 @@ impl RapidGit {
 
     fn request_show(&self) {
         if let Some(open) = &self.open
-            && let Some(id) = &open.commit_selected
+            && let Some(target) = open.target()
         {
-            self.worker.show(self.session, &open.repo, id, self.highlight());
+            self.worker.show(self.session, &open.repo, target, self.highlight());
+        }
+    }
+
+    /// Lit ce qui est choisi, si ce n'est pas déjà à l'écran.
+    fn show_target(&self) {
+        if let Some(open) = &self.open
+            && open.target().as_ref() != open.shown.as_ref().map(|(t, _)| t)
+        {
+            self.request_show();
+        }
+    }
+
+    fn load_stashes(&self) {
+        if let Some(open) = &self.open {
+            self.worker.stashes(self.session, &open.repo);
         }
     }
 
@@ -617,6 +651,8 @@ impl RapidGit {
                     self.status_pending = false;
                     self.last_status = Instant::now();
                     let mut moved = false;
+                    let stashes = |o: &Option<Open>| o.as_ref().map(|o| o.status.stashes);
+                    let stashes_before = stashes(&self.open);
                     if let Some(open) = &mut self.open {
                         open.status_time = took;
                         match result {
@@ -634,6 +670,9 @@ impl RapidGit {
                     }
                     if moved {
                         self.load_prs();
+                    }
+                    if stashes(&self.open) != stashes_before {
+                        self.load_stashes();
                     }
                     // Le contenu peut changer sans que le statut change ; le
                     // fil du diff ne refait le calcul que si le fichier a bougé.
@@ -658,16 +697,28 @@ impl RapidGit {
                         }
                     }
                 }
-                Event::Show { session, id, result } if session == self.session => {
+                Event::Show { session, target, result } if session == self.session => {
                     if let Some(open) = &mut self.open
-                        && open.commit_selected.as_deref() == Some(id.as_str())
+                        && open.target().as_ref() == Some(&target)
                     {
-                        let (message, diff) = result.unwrap_or_else(|e| (String::new(), Diff::message(e.message)));
-                        let same = open.shown.as_ref().is_some_and(|(i, _, d)| *i == id && d.same_content(&diff));
-                        open.shown = Some((id, message, diff));
-                        if !same && open.tab == Tab::History {
-                            self.search.stale = true;
+                        let shown = result
+                            .unwrap_or_else(|e| Shown { diff: Diff::message(e.message), ..Default::default() });
+                        let same = |(t, s): &(Target, Shown)| *t == target && s.diff.same_content(&shown.diff);
+                        self.search.stale |= !open.shown.as_ref().is_some_and(same);
+                        open.shown = Some((target, shown));
+                    }
+                }
+                Event::Stashes { session, result } if session == self.session => {
+                    if let (Some(open), Ok(stashes)) = (&mut self.open, result) {
+                        open.stashes = stashes;
+                        if !open.stashes.iter().any(|s| Some(&s.id) == open.stash_selected.as_ref()) {
+                            open.stash_selected = open.stashes.first().map(|s| s.id.clone());
+                            open.scroll_diff_to_top = true;
                         }
+                        if open.stashes.is_empty() && open.tab == Tab::Stash {
+                            self.apply(Action::Tab(Tab::Changes));
+                        }
+                        self.show_target();
                     }
                 }
                 Event::Branches { session, result } if session == self.session => {
@@ -827,8 +878,11 @@ impl RapidGit {
             }
         }
         if let Some(open) = &self.open {
-            if open.history_loaded && !matches!(kind, JobKind::Ignore | JobKind::Discard | JobKind::Stash | JobKind::Resolve | JobKind::Take) {
+            if open.history_loaded && !matches!(kind, JobKind::Ignore | JobKind::Discard | JobKind::Stash | JobKind::StashPop | JobKind::StashDrop | JobKind::Resolve | JobKind::Take) {
                 self.worker.log(self.session, &open.repo, &open.scope);
+            }
+            if matches!(kind, JobKind::Stash | JobKind::StashPop | JobKind::StashDrop) {
+                self.load_stashes();
             }
             if matches!(kind, JobKind::Switch | JobKind::CreateBranch | JobKind::DeleteBranch | JobKind::Fetch | JobKind::Pull | JobKind::Merge | JobKind::CheckoutPr) {
                 self.worker.branches(self.session, &open.repo);
@@ -954,6 +1008,11 @@ impl RapidGit {
                         open.scroll_commit_to_selected = true;
                         actions.push(Action::SelectCommit(open.history[next].id.clone()));
                     }
+                    Tab::Stash if !open.stashes.is_empty() => {
+                        let pos = open.stashes.iter().position(|s| Some(&s.id) == open.stash_selected.as_ref());
+                        let next = step(pos, down, open.stashes.len());
+                        actions.push(Action::SelectStash(open.stashes[next].id.clone()));
+                    }
                     _ => {}
                 }
             }
@@ -1027,6 +1086,16 @@ impl RapidGit {
                     self.request_show();
                 }
             }
+            Action::SelectStash(id) => {
+                if let Some(open) = &mut self.open
+                    && open.stash_selected.as_ref() != Some(&id)
+                {
+                    open.stash_selected = Some(id);
+                    open.scroll_diff_to_top = true;
+                    self.search.stale = true;
+                    self.request_show();
+                }
+            }
             Action::Tab(tab) => {
                 let Some(open) = &mut self.open else { return };
                 open.tab = tab;
@@ -1034,6 +1103,7 @@ impl RapidGit {
                 if tab == Tab::History && !open.history_loaded {
                     self.load_history();
                 }
+                self.show_target();
             }
             Action::AskDiscard(entries) => {
                 if !entries.is_empty() {
@@ -1057,7 +1127,8 @@ impl RapidGit {
                 }
             }
             Action::Stash => self.start(Job::Stash),
-            Action::StashPop => self.start(Job::StashPop),
+            Action::StashPop(id) => self.start(Job::StashPop(id)),
+            Action::StashDrop(id) => self.start(Job::StashDrop(id)),
             Action::Merge(name) => self.start(Job::Merge(name)),
             Action::Resolve { index, side } => {
                 let Some(open) = &self.open else { return };
@@ -1270,7 +1341,7 @@ impl eframe::App for RapidGit {
             Panel::bottom("pied").exact_size(28.0).frame(bar(14, 0)).show(ui, |ui| self.footer(ui));
             Panel::left("changements")
                 .default_size(336.0)
-                .size_range(240.0..=600.0)
+                .size_range(280.0..=600.0)
                 .resizable(true)
                 .frame(Frame::new().fill(p.panel))
                 .show(ui, |ui| self.sidebar(ui, &mut actions));
@@ -1548,5 +1619,35 @@ mod tests {
         app.apply(Action::History(Scope::Head));
         wait(&mut app, |a| open(a).history_read);
         assert_eq!(open(&app).history[0].summary, "autre");
+    }
+
+    #[test]
+    fn l_onglet_des_stash_suit_leur_nombre() {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = app(t.path());
+        for name in ["a", "b"] {
+            std::fs::write(t.path().join(name), "1\n").unwrap();
+            git(t.path(), &["stash", "push", "-q", "-u", "-m", name]);
+        }
+        refresh(&mut app);
+        app.apply(Action::Tab(Tab::Stash));
+        let title = |a: &RapidGit| {
+            let (target, shown) = open(a).shown.as_ref()?;
+            let Target::Stash(id) = target else { return None };
+            let stash = open(a).stashes.iter().find(|s| &s.id == id)?;
+            Some((stash.title.clone(), shown.diff.added))
+        };
+        wait(&mut app, |a| title(a) == Some(("b".into(), 1)));
+        let oldest = open(&app).stashes[1].id.clone();
+        app.apply(Action::SelectStash(oldest.clone()));
+        wait(&mut app, |a| title(a) == Some(("a".into(), 1)));
+
+        app.apply(Action::StashPop(Some(oldest)));
+        wait(&mut app, |a| a.running.is_none() && open(a).stashes.len() == 1);
+        assert!(t.path().join("a").exists() && !t.path().join("b").exists());
+        let last = open(&app).stashes[0].id.clone();
+        app.apply(Action::StashDrop(last));
+        wait(&mut app, |a| a.running.is_none() && open(a).stashes.is_empty());
+        assert_eq!(open(&app).tab, Tab::Changes);
     }
 }

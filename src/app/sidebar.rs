@@ -22,11 +22,21 @@ impl RapidGit {
         let Some(open) = &self.open else { return };
         let tab = open.tab;
         let changes = open.status.entries.len();
+        let stashes = open.status.stashes;
         Panel::top("onglets").exact_size(42.0).frame(Frame::new()).show(ui, |ui| {
-            let (left, right) = ui.max_rect().split_left_right_at_fraction(0.5);
-            for (rect, target, text, n) in
-                [(left, Tab::Changes, "Changements", changes), (right, Tab::History, "Historique", 0)]
-            {
+            let mut tabs = vec![(Tab::Changes, "Changements", changes), (Tab::History, "Historique", 0)];
+            if stashes > 0 {
+                tabs.push((Tab::Stash, "De côté", stashes));
+            }
+            // À la largeur minimale, trois parts égales couperaient « Changements ».
+            let weight = |text: &str, n: usize| (text.chars().count() + if n > 0 { 3 } else { 0 }) as f32;
+            let total: f32 = if stashes > 0 { tabs.iter().map(|t| weight(t.1, t.2)).sum() } else { 2.0 };
+            let mut rest = ui.max_rect();
+            let full = rest.width();
+            for (target, text, n) in tabs {
+                let share = if stashes > 0 { weight(text, n) } else { 1.0 };
+                let (rect, next) = rest.split_left_right_at_x(rest.left() + full * share / total);
+                rest = next;
                 if tab_button(ui, rect, text, n, tab == target).clicked() {
                     actions.push(Action::Tab(target));
                 }
@@ -35,6 +45,7 @@ impl RapidGit {
         match tab {
             Tab::Changes => self.changes_list(ui, actions),
             Tab::History => self.history_list(ui, actions),
+            Tab::Stash => self.stash_list(ui, actions),
         }
     }
 

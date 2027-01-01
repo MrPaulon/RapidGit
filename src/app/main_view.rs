@@ -19,6 +19,7 @@ impl RapidGit {
         self.update_search();
         match self.open.as_ref().map(|o| o.tab) {
             Some(Tab::History) => self.commit_view(ui, actions),
+            Some(Tab::Stash) => self.stash_view(ui, actions),
             Some(Tab::Changes) => self.changes_view(ui, actions),
             None => {}
         }
@@ -81,6 +82,30 @@ impl RapidGit {
                 });
             });
         });
+    }
+
+    /// Le diff lu en entier (commit, stash), une fois son en-tête dessiné.
+    pub(super) fn shown_diff(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let Some(open) = &mut self.open else { return };
+        let Some((_, shown)) = &open.shown else { return };
+        if let Some(m) = &shown.diff.message {
+            centered_message(ui, "", m);
+            return;
+        }
+        let reset = std::mem::take(&mut open.scroll_diff_to_top);
+        self.search_bar(ui);
+        let Some((_, shown)) = self.open.as_ref().and_then(|o| o.shown.as_ref()) else { return };
+        let needle = if self.search.open { self.search.text.to_ascii_lowercase() } else { String::new() };
+        let current = self.search.matches.get(self.search.current).copied();
+        let opts = DiffOptions {
+            reset_scroll: reset,
+            scroll_to: if std::mem::take(&mut self.search.scroll) { current } else { None },
+            excluded: None,
+            search: &needle,
+            current_match: current.filter(|_| self.search.open),
+        };
+        show_diff(ui, &shown.diff, &opts, p);
     }
 
     fn changes_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {

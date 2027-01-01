@@ -32,6 +32,11 @@ pub fn low_button<'a>(ui: &mut Ui, look: Look, atoms: impl IntoAtoms<'a>) -> Res
     sized_button(ui, look, true, vec2(0.0, 28.0), atoms)
 }
 
+/// Comme `low_button`, mais peut être désactivé.
+pub fn header_button<'a>(ui: &mut Ui, look: Look, enabled: bool, atoms: impl IntoAtoms<'a>) -> Response {
+    sized_button(ui, look, enabled, vec2(0.0, 28.0), atoms)
+}
+
 pub fn wide_button(ui: &mut Ui, look: Look, enabled: bool, text: &str) -> Response {
     let size = vec2(ui.available_width(), 36.0);
     sized_button(ui, look, enabled, size, (Atom::grow(), text, Atom::grow()))

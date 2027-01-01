@@ -38,7 +38,8 @@ bureau (X11 ou Wayland, OpenGL, fontconfig, GTK 3).
   défaire un commit (revert), créer une branche ou un tag dessus ;
 - **cherry-pick** : clic droit sur une branche, « Voir ses commits », puis
   reprendre celui que tu veux ;
-- mettre de côté et réappliquer les changements (stash) ;
+- mettre de côté les changements (stash), voir le contenu de chaque stash,
+  réappliquer ou supprimer celui que tu choisis ;
 - fetch, pull, push, publication d'une nouvelle branche, push forcé protégé
   (`--force-with-lease --force-if-includes`), annulation, fetch automatique toutes les 10 minutes ;
 - **pull requests** GitHub : celle de la branche et l'état de sa CI, création,
@@ -85,7 +86,7 @@ terminal (pinentry-mac sous macOS, ou un agent déjà déverrouillé).
 | `src/config.rs` | Dépôts récents, brouillons, réglages |
 | `src/system.rs` | Ouvrir un fichier, l'afficher dans le gestionnaire de fichiers |
 | `src/icon.rs` | Icône dessinée par le code |
-| `src/app/` | Interface : `mod.rs` (état et actions), `top_bar.rs`, `sidebar.rs`, `main_view.rs`, `history.rs`, `repos.rs`, `diff_view.rs`, `dialogs.rs`, `clone.rs`, `pulls.rs`, `widgets.rs`, `icons.rs`, `theme.rs` |
+| `src/app/` | Interface : `mod.rs` (état et actions), `top_bar.rs`, `sidebar.rs`, `main_view.rs`, `history.rs`, `repos.rs`, `diff_view.rs`, `dialogs.rs`, `clone.rs`, `stash.rs`, `pulls.rs`, `widgets.rs`, `icons.rs`, `theme.rs` |
 | `assets/fonts/` | IBM Plex Sans et Mono, intégrées à l'exécutable (licence OFL) |
 
 Choix faits pour la vitesse :

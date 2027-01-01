@@ -11,7 +11,7 @@ use eframe::egui;
 use crate::conflict::Side;
 use crate::diff::Diff;
 use crate::forge::{Gh, Host, NewPr, Prs, RemoteRepo, Site};
-use crate::git::{self, Branch, Canceller, Commit, Entry, Fingerprint, GitError, Operation, Partial, Repo, RepoPath, Result, Scope, Status, Take};
+use crate::git::{self, Branch, Canceller, Commit, Entry, Fingerprint, GitError, Operation, Partial, Repo, RepoPath, Result, Scope, Stash, Status, Take};
 use crate::highlight;
 
 /// Nombre de commits lus pour l'historique.
@@ -44,7 +44,9 @@ pub enum Job {
     CreateTag { name: String, id: String },
     DeleteBranch { name: String, force: bool },
     Stash,
-    StashPop,
+    /// Le stash donné, ou le dernier.
+    StashPop(Option<String>),
+    StashDrop(String),
     Abort(Operation),
     UndoCommit(String),
     CherryPick(String),
@@ -73,6 +75,7 @@ pub enum JobKind {
     DeleteBranch,
     Stash,
     StashPop,
+    StashDrop,
     Abort,
     UndoCommit,
     CherryPick,
@@ -115,6 +118,7 @@ impl JobKind {
             JobKind::DeleteBranch => "Suppression de branche",
             JobKind::Stash => "Mise de côté",
             JobKind::StashPop => "Réapplication",
+            JobKind::StashDrop => "Suppression",
             JobKind::Abort => "Abandon",
             JobKind::CherryPick => "Cherry-pick",
             JobKind::Revert => "Revert",
@@ -144,6 +148,7 @@ impl JobKind {
             JobKind::DeleteBranch => "Branche supprimée",
             JobKind::Stash => "Changements mis de côté",
             JobKind::StashPop => "Changements réappliqués",
+            JobKind::StashDrop => "Changements mis de côté supprimés",
             JobKind::Abort => "Opération abandonnée",
             JobKind::CherryPick => "Commit repris dans la branche actuelle",
             JobKind::Revert => "Commit défait par un nouveau commit",
@@ -174,7 +179,8 @@ impl Job {
             Job::CreateBranch { .. } => JobKind::CreateBranch,
             Job::DeleteBranch { .. } => JobKind::DeleteBranch,
             Job::Stash => JobKind::Stash,
-            Job::StashPop => JobKind::StashPop,
+            Job::StashPop(_) => JobKind::StashPop,
+            Job::StashDrop(_) => JobKind::StashDrop,
             Job::Abort(_) => JobKind::Abort,
             Job::CherryPick(_) => JobKind::CherryPick,
             Job::Revert(_) => JobKind::Revert,
@@ -209,7 +215,8 @@ pub enum Event {
     RemoteRepos(Result<Vec<RemoteRepo>>),
     Branches { session: u64, result: Result<Vec<Branch>> },
     Log { session: u64, scope: Scope, result: Result<Vec<Commit>> },
-    Show { session: u64, id: String, result: Result<(String, Diff)> },
+    Show { session: u64, target: Target, result: Result<Shown> },
+    Stashes { session: u64, result: Result<Vec<Stash>> },
     LastMessage { session: u64, result: Result<String> },
     /// Message du commit que l'on vient d'annuler.
     Undone { session: u64, message: String },
@@ -233,10 +240,35 @@ struct DiffRequest {
     generation: u64,
 }
 
+/// Ce que l'on lit en entier, hors des changements en cours.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Commit(String),
+    Stash(String),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Shown {
+    pub message: String,
+    pub diff: Diff,
+}
+
+impl Shown {
+    fn read(repo: &Repo, target: &Target) -> Result<Shown> {
+        Ok(match target {
+            Target::Commit(id) => {
+                let (message, diff) = repo.show(id)?;
+                Shown { message, diff }
+            }
+            Target::Stash(id) => Shown { diff: repo.show_stash(id)?, ..Default::default() },
+        })
+    }
+}
+
 struct ShowRequest {
     session: u64,
     repo: Repo,
-    id: String,
+    target: Target,
     highlight: Option<bool>,
 }
 
@@ -333,11 +365,11 @@ impl Worker {
         let o = out.clone();
         std::thread::spawn(move || {
             while let Some(r) = latest(&show_rx) {
-                let mut result = r.repo.show(&r.id);
-                if let (Ok((_, diff)), Some(dark)) = (&mut result, r.highlight) {
-                    highlight::highlight(diff, "", dark);
+                let mut result = Shown::read(&r.repo, &r.target);
+                if let (Ok(shown), Some(dark)) = (&mut result, r.highlight) {
+                    highlight::highlight(&mut shown.diff, "", dark);
                 }
-                o.send(Event::Show { session: r.session, id: r.id, result });
+                o.send(Event::Show { session: r.session, target: r.target, result });
             }
         });
 
@@ -370,8 +402,8 @@ impl Worker {
         });
     }
 
-    pub fn show(&self, session: u64, repo: &Repo, id: &str, highlight: Option<bool>) {
-        let _ = self.show_tx.send(ShowRequest { session, repo: repo.clone(), id: id.to_owned(), highlight });
+    pub fn show(&self, session: u64, repo: &Repo, target: Target, highlight: Option<bool>) {
+        let _ = self.show_tx.send(ShowRequest { session, repo: repo.clone(), target, highlight });
     }
 
     pub fn branches(&self, session: u64, repo: &Repo) {
@@ -382,6 +414,11 @@ impl Worker {
     pub fn log(&self, session: u64, repo: &Repo, scope: &Scope) {
         let (repo, scope) = (repo.clone(), scope.clone());
         self.query(move || Event::Log { session, result: repo.log(&scope, LOG_LIMIT), scope });
+    }
+
+    pub fn stashes(&self, session: u64, repo: &Repo) {
+        let repo = repo.clone();
+        self.query(move || Event::Stashes { session, result: repo.stashes() });
     }
 
     pub fn last_message(&self, session: u64, repo: &Repo) {
@@ -438,7 +475,8 @@ impl Worker {
                     Job::CreateTag { name, id } => repo.create_tag(&name, &id),
                     Job::DeleteBranch { name, force } => repo.delete_branch(&name, force),
                     Job::Stash => repo.stash(),
-                    Job::StashPop => repo.stash_pop(),
+                    Job::StashPop(id) => repo.stash_pop(id.as_deref()),
+                    Job::StashDrop(id) => repo.stash_drop(&id),
                     Job::Abort(op) => repo.abort(op),
                     Job::CherryPick(id) => repo.cherry_pick(&id),
                     Job::Revert(id) => repo.revert(&id),

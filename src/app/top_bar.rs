@@ -96,11 +96,11 @@ impl RapidGit {
                 actions.push(Action::Stash);
             }
             let pop = match st.stashes {
-                0 => "Réappliquer les changements mis de côté".to_owned(),
-                n => format!("Réappliquer les changements mis de côté ({n})"),
+                0 | 1 => "Réappliquer les changements mis de côté".to_owned(),
+                _ => "Réappliquer les derniers changements mis de côté".to_owned(),
             };
             if ui.add_enabled(idle && st.stashes > 0, Button::new(pop)).on_hover_text("git stash pop").clicked() {
-                actions.push(Action::StashPop);
+                actions.push(Action::StashPop(None));
             }
             ui.separator();
             if ui.checkbox(&mut self.settings.auto_fetch, "Fetch automatique (toutes les 10 min)").changed() {

@@ -6,7 +6,6 @@ use eframe::egui::{
 };
 
 use super::dialogs::Dialog;
-use super::diff_view::{DiffOptions, show_diff};
 use super::icons::Icon;
 use super::theme::{medium, palette, semibold};
 use super::widgets::{
@@ -14,7 +13,7 @@ use super::widgets::{
 };
 use super::{Action, RapidGit};
 use crate::git::{Commit, Operation, Scope};
-use crate::worker::LOG_LIMIT;
+use crate::worker::{LOG_LIMIT, Shown, Target};
 
 const COMMIT_ROW: f32 = 52.0;
 const TITLE_ROW: f32 = 32.0;
@@ -155,10 +154,13 @@ impl RapidGit {
 
     pub(super) fn commit_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = palette(ui);
-        let shown = self.open.as_ref().and_then(|o| o.shown.as_ref()).map(|(id, _, _)| id.as_str());
-        let allowed = self.allowed(shown.unwrap_or_default());
+        let id = match self.open.as_ref().and_then(|o| o.shown.as_ref()) {
+            Some((Target::Commit(id), _)) => Some(id.clone()),
+            _ => None,
+        };
+        let allowed = self.allowed(id.as_deref().unwrap_or_default());
         let Some(open) = &mut self.open else { return };
-        let Some((id, message, diff)) = &open.shown else {
+        let (Some(id), Some((_, Shown { message, diff }))) = (&id, &open.shown) else {
             if open.commit_selected.is_some() {
                 centered_message(ui, "Lecture du commit…", "");
             } else {
@@ -222,24 +224,7 @@ impl RapidGit {
                 }
             });
         });
-        if let Some(m) = &diff.message {
-            centered_message(ui, "", m);
-            return;
-        }
-        let reset = std::mem::take(&mut open.scroll_diff_to_top);
-        self.search_bar(ui);
-        let Some(open) = &self.open else { return };
-        let Some((_, _, diff)) = &open.shown else { return };
-        let needle = if self.search.open { self.search.text.to_ascii_lowercase() } else { String::new() };
-        let current = self.search.matches.get(self.search.current).copied();
-        let opts = DiffOptions {
-            reset_scroll: reset,
-            scroll_to: if std::mem::take(&mut self.search.scroll) { current } else { None },
-            excluded: None,
-            search: &needle,
-            current_match: current.filter(|_| self.search.open),
-        };
-        show_diff(ui, diff, &opts, p);
+        self.shown_diff(ui);
     }
 }
 

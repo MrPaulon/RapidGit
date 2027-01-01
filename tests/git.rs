@@ -391,7 +391,7 @@ fn stash_et_gitignore() {
     repo.stash().unwrap();
     let st = repo.status(false).unwrap();
     assert_eq!((st.entries.len(), st.stashes), (0, 1));
-    repo.stash_pop().unwrap();
+    repo.stash_pop(None).unwrap();
     let st = repo.status(false).unwrap();
     assert_eq!((st.entries.len(), st.stashes), (2, 0));
 
@@ -426,18 +426,18 @@ fn erreurs_de_stash_pop() {
     fs::write(t.path().join("neuf"), "n\n").unwrap();
     repo.stash().unwrap();
     fs::write(t.path().join("neuf"), "autre\n").unwrap();
-    let err = repo.stash_pop().unwrap_err();
+    let err = repo.stash_pop(None).unwrap_err();
     assert!(err.contains("existe déjà sur le disque"), "{err}");
     assert_eq!(fs::read_to_string(t.path().join("neuf")).unwrap(), "autre\n");
     assert_eq!(repo.status(false).unwrap().stashes, 1);
 
     fs::remove_file(t.path().join("neuf")).unwrap();
-    repo.stash_pop().unwrap();
+    repo.stash_pop(None).unwrap();
     fs::write(t.path().join("a"), "2\n").unwrap();
     repo.stash().unwrap();
     fs::write(t.path().join("a"), "3\n").unwrap();
     commit_all(&repo, "autre version");
-    assert_eq!(repo.stash_pop().unwrap_err().kind, ErrorKind::Conflict);
+    assert_eq!(repo.stash_pop(None).unwrap_err().kind, ErrorKind::Conflict);
     assert_eq!(repo.status(false).unwrap().stashes, 1);
 }
 
@@ -912,4 +912,39 @@ fn branche_et_tag_sur_un_commit() {
     repo.create_branch("ancienne", Some(&first)).unwrap();
     assert_eq!(sh(t.path(), &["rev-parse", "HEAD"]), first);
     assert_eq!(repo.status(false).unwrap().branch.as_deref(), Some("ancienne"));
+}
+
+#[test]
+fn choisir_un_stash() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(t.path());
+    let write = |name: &str, text: &str| fs::write(t.path().join(name), text).unwrap();
+    write("f", "0\n");
+    commit_all(&repo, "départ : f");
+    write("f", "1\n");
+    write("été", "nouveau\n");
+    repo.stash().unwrap();
+    write("g", "2\n");
+    sh(t.path(), &["stash", "push", "-q", "-u", "-m", "mon essai"]);
+
+    let stashes = repo.stashes().unwrap();
+    let titles: Vec<&str> = stashes.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(titles, ["mon essai", "Sur main, après « départ : f »"]);
+    assert_eq!(repo.status(false).unwrap().stashes, 2);
+    let old = &stashes[1].id;
+    let diff = repo.show_stash(old).unwrap();
+    let files: Vec<_> = diff.files.iter().map(|f| diff.full_text(&diff.lines[f.line])).collect();
+    assert_eq!((files, diff.added, diff.removed), (vec!["f", "été"], 2, 1));
+
+    write("h", "3\n");
+    repo.stash().unwrap();
+    repo.stash_pop(Some(old)).unwrap();
+    assert_eq!(fs::read_to_string(t.path().join("f")).unwrap(), "1\n");
+    assert!(t.path().join("été").exists() && !t.path().join("g").exists() && !t.path().join("h").exists());
+    assert!(repo.stash_pop(Some(old)).unwrap_err().contains("ne sont plus"));
+
+    repo.stash_drop(&stashes[0].id).unwrap();
+    let left = repo.stashes().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(repo.show_stash(&left[0].id).unwrap().added, 1);
 }
