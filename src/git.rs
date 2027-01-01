@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use crate::diff::{Diff, human_size};
+use crate::forge::Host;
 
 /// Ce qui a échoué, pour que l'interface propose la bonne suite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,7 +286,11 @@ fn kill_tree(child: &mut Child) {
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn command(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    tool("git".as_ref(), dir)
+}
+
+pub(crate) fn tool(program: &OsStr, dir: &Path) -> Command {
+    let mut cmd = Command::new(program);
     cmd.current_dir(dir)
         // Un chemin nommé « *.rs » ou « :x » doit être pris au pied de la lettre.
         .env("GIT_LITERAL_PATHSPECS", "1")
@@ -936,6 +941,62 @@ impl Repo {
         Err(explain_local_error(e))
     }
 
+    // ----------------------------------------------------------- site distant
+
+    /// Adresse du dépôt distant de la branche actuelle et nom qu'elle y porte
+    /// (`refs/heads/…`).
+    pub(crate) fn tracked(&self) -> Option<(String, String)> {
+        let branch = trimmed(run(self.git(&["symbolic-ref", "--short", "HEAD"]), None).ok()?);
+        let remote = self.config(&format!("branch.{branch}.remote"))?;
+        let merge = self.config(&format!("branch.{branch}.merge"))?;
+        // `gh` peut y mettre directement une adresse au lieu d'un nom.
+        let url = self.config(&format!("remote.{remote}.url")).unwrap_or(remote);
+        Some((url, merge))
+    }
+
+    pub fn host(&self) -> Option<Host> {
+        ["upstream", "origin"].iter().find_map(|r| Host::from_remote(&self.config(&format!("remote.{r}.url"))?))
+    }
+
+    /// Branche par défaut du dépôt distant, telle que git la connaît.
+    pub(crate) fn default_branch(&self) -> Option<String> {
+        ["upstream", "origin"].iter().find_map(|remote| {
+            let head = format!("refs/remotes/{remote}/HEAD");
+            let target = trimmed(run(self.git(&["symbolic-ref", "--quiet", &head]), None).ok()?);
+            target.strip_prefix(&format!("refs/remotes/{remote}/")).map(str::to_owned)
+        })
+    }
+
+    /// Titre et description d'une PR vers `base`, tirés des commits.
+    pub fn describe_pr(&self, base: &str) -> Result<(String, String)> {
+        let known = |r: &&str| {
+            run(self.git(&["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{r}/{base}")]), None).is_ok()
+        };
+        let Some(remote) = ["upstream", "origin"].into_iter().find(known) else {
+            return Ok(Default::default());
+        };
+        let range = format!("refs/remotes/{remote}/{base}..HEAD");
+        let log = run(self.git(&["log", "-z", "--reverse", "--no-merges", "-n100", "--format=%B", &range]), None)?;
+        let log = String::from_utf8_lossy(&log);
+        let messages: Vec<&str> = log.split('\0').map(str::trim).filter(|m| !m.is_empty()).collect();
+        Ok(match messages[..] {
+            [] => Default::default(),
+            [one] => {
+                let (title, body) = one.split_once('\n').unwrap_or((one, ""));
+                (title.trim().to_owned(), body.trim().to_owned())
+            }
+            _ => {
+                let branch = trimmed(run(self.git(&["symbolic-ref", "--short", "HEAD"]), None)?);
+                let name = branch.rsplit('/').next().unwrap_or(&branch).replace(['-', '_'], " ");
+                let mut chars = name.chars();
+                let title = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+                let list: Vec<String> =
+                    messages.iter().filter_map(|m| m.lines().next()).map(|m| format!("- {m}")).collect();
+                (title, list.join("\n"))
+            }
+        })
+    }
+
     // ----------------------------------------------------------- réseau
 
     pub fn fetch(&self, cancel: &Canceller) -> Result<()> {
@@ -1006,41 +1067,14 @@ impl Repo {
         if !custom_ssh {
             cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
         }
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let mut child = cmd.spawn().map_err(spawn_error)?;
-        let stdout = child.stdout.take().expect("stdout redirigé");
-        let mut stderr = child.stderr.take().expect("stderr redirigé");
-        {
-            let mut state = cancel.state();
-            if state.cancelled {
-                kill_tree(&mut child);
-            }
-            state.child = Some(child);
-        }
-        let out_reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = { stdout }.read_to_end(&mut buf);
-            buf
-        });
-        let mut err = Vec::new();
-        let _ = stderr.read_to_end(&mut err);
-        let out = out_reader.join().unwrap_or_default();
-
-        // Les tubes sont fermés : git a fini ou est sur le point de finir.
-        let (exit, cancelled) = {
-            let mut state = cancel.state();
-            let mut child = state.child.take().expect("processus enregistré");
-            (child.wait().map_err(|e| e.to_string())?, state.cancelled)
-        };
-        if exit.success() {
+        let done = run_command(cmd, cancel).map_err(|e| match e.kind {
+            ErrorKind::Missing => spawn_error(std::io::ErrorKind::NotFound.into()),
+            _ => e,
+        })?;
+        if done.success {
             return Ok(());
         }
-        if cancelled {
-            return Err(GitError::new(ErrorKind::Cancelled, "Opération annulée."));
-        }
-        let err = clean_stderr(&err);
-        let out = String::from_utf8_lossy(&out);
+        let (out, err) = (done.out, done.err);
         if out.contains("CONFLICT") {
             return Err(GitError::new(
                 ErrorKind::Conflict,
@@ -1051,7 +1085,52 @@ impl Repo {
     }
 }
 
-fn hinted(kind: ErrorKind, hint: &str, err: &str) -> GitError {
+pub(crate) struct Done {
+    pub success: bool,
+    pub out: String,
+    pub err: String,
+}
+
+/// Exécute une commande que `cancel` peut interrompre, avec les processus
+/// qu'elle a lancés. Programme introuvable : [`ErrorKind::Missing`].
+pub(crate) fn run_command(mut cmd: Command, cancel: &Canceller) -> Result<Done> {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => GitError::new(ErrorKind::Missing, e.to_string()),
+        _ => e.to_string().into(),
+    })?;
+    let stdout = child.stdout.take().expect("stdout redirigé");
+    let mut stderr = child.stderr.take().expect("stderr redirigé");
+    {
+        let mut state = cancel.state();
+        if state.cancelled {
+            kill_tree(&mut child);
+        }
+        state.child = Some(child);
+    }
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = { stdout }.read_to_end(&mut buf);
+        buf
+    });
+    let mut err = Vec::new();
+    let _ = stderr.read_to_end(&mut err);
+    let out = out_reader.join().unwrap_or_default();
+
+    // Les tubes sont fermés : git a fini ou est sur le point de finir.
+    let (exit, cancelled) = {
+        let mut state = cancel.state();
+        let mut child = state.child.take().expect("processus enregistré");
+        (child.wait().map_err(|e| e.to_string())?, state.cancelled)
+    };
+    if cancelled && !exit.success() {
+        return Err(GitError::new(ErrorKind::Cancelled, "Opération annulée."));
+    }
+    Ok(Done { success: exit.success(), out: String::from_utf8_lossy(&out).into_owned(), err: clean_stderr(&err) })
+}
+
+pub(crate) fn hinted(kind: ErrorKind, hint: &str, err: &str) -> GitError {
     GitError::new(kind, format!("{hint}\n\n{err}"))
 }
 
@@ -1091,7 +1170,7 @@ fn explain_network_error(err: &str) -> GitError {
     }
 }
 
-fn explain_local_error(e: GitError) -> GitError {
+pub(crate) fn explain_local_error(e: GitError) -> GitError {
     if e.contains("would be overwritten") {
         hinted(
             ErrorKind::WouldOverwrite,

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::diff::Diff;
+use crate::forge::{Gh, Host, NewPr, Prs, Site};
 use crate::git::{Branch, Canceller, Commit, Entry, Fingerprint, GitError, Operation, Partial, Repo, RepoPath, Result, Status};
 use crate::highlight;
 
@@ -44,6 +45,8 @@ pub enum Job {
     AbortMerge,
     UndoCommit(String),
     Merge(String),
+    CreatePr(NewPr),
+    CheckoutPr(u32),
     Ignore(String),
 }
 
@@ -64,13 +67,24 @@ pub enum JobKind {
     AbortMerge,
     UndoCommit,
     Merge,
+    CreatePr,
+    CheckoutPr,
     Ignore,
 }
 
 impl JobKind {
     /// Les opérations réseau s'affichent avec un compteur et peuvent s'annuler.
     pub fn network(self) -> bool {
-        matches!(self, JobKind::Fetch | JobKind::AutoFetch | JobKind::FetchAll | JobKind::Pull | JobKind::Push)
+        matches!(
+            self,
+            JobKind::Fetch
+                | JobKind::AutoFetch
+                | JobKind::FetchAll
+                | JobKind::Pull
+                | JobKind::Push
+                | JobKind::CreatePr
+                | JobKind::CheckoutPr
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -89,6 +103,8 @@ impl JobKind {
             JobKind::AbortMerge => "Abandon de la fusion",
             JobKind::UndoCommit => "Annulation du commit",
             JobKind::Merge => "Fusion",
+            JobKind::CreatePr => "Création de la PR",
+            JobKind::CheckoutPr => "Récupération de la PR",
             JobKind::Ignore => "Ajout au .gitignore",
         }
     }
@@ -110,6 +126,8 @@ impl JobKind {
             JobKind::AbortMerge => "Fusion abandonnée",
             JobKind::UndoCommit => "Commit annulé, ses changements sont conservés",
             JobKind::Merge => "Branche fusionnée",
+            JobKind::CreatePr => "PR créée",
+            JobKind::CheckoutPr => "Branche de la PR récupérée",
             JobKind::Ignore => "Ajouté au .gitignore",
         })
     }
@@ -133,6 +151,8 @@ impl Job {
             Job::AbortMerge => JobKind::AbortMerge,
             Job::UndoCommit(_) => JobKind::UndoCommit,
             Job::Merge(_) => JobKind::Merge,
+            Job::CreatePr(_) => JobKind::CreatePr,
+            Job::CheckoutPr(_) => JobKind::CheckoutPr,
             Job::Ignore(_) => JobKind::Ignore,
         }
     }
@@ -152,6 +172,10 @@ pub enum Event {
     LastMessage { session: u64, result: Result<String> },
     /// Message du commit que l'on vient d'annuler.
     Undone { session: u64, message: String },
+    /// Site qui héberge le dépôt et, sur GitHub, ses PR.
+    Prs { session: u64, host: Option<Host>, result: Result<Prs> },
+    /// Titre et description proposés pour une PR vers `base`.
+    PrDraft { session: u64, base: String, result: Result<(String, String)> },
     /// Résumé d'un dépôt récent, pour la vue d'ensemble.
     Overview { path: PathBuf, result: Result<Status> },
 }
@@ -324,6 +348,23 @@ impl Worker {
         self.query(move || Event::LastMessage { session, result: repo.last_message() });
     }
 
+    pub fn prs(&self, session: u64, repo: &Repo) {
+        let repo = repo.clone();
+        self.query(move || {
+            let host = repo.host();
+            let result = match host.as_ref().map(|h| h.site) {
+                Some(Site::GitHub) => Gh::default().list(&repo, &Canceller::default()),
+                _ => Ok(Prs::default()),
+            };
+            Event::Prs { session, host, result }
+        });
+    }
+
+    pub fn pr_draft(&self, session: u64, repo: &Repo, base: String) {
+        let repo = repo.clone();
+        self.query(move || Event::PrDraft { session, result: repo.describe_pr(&base), base });
+    }
+
     pub fn overview(&self, paths: &[PathBuf]) {
         for path in paths {
             let path = path.clone();
@@ -360,6 +401,8 @@ impl Worker {
                         repo.undo_commit(&id).map(|message| out.send(Event::Undone { session, message }))
                     }
                     Job::Merge(name) => repo.merge(&name),
+                    Job::CreatePr(pr) => Gh::default().create(&repo, &pr, &cancel),
+                    Job::CheckoutPr(number) => Gh::default().checkout(&repo, number, &cancel),
                     Job::Ignore(pattern) => repo.ignore(&pattern),
                 },
             };

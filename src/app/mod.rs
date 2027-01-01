@@ -5,6 +5,7 @@ mod diff_view;
 mod history;
 mod icons;
 mod main_view;
+mod pulls;
 mod repos;
 mod sidebar;
 mod theme;
@@ -19,6 +20,7 @@ use eframe::egui::{self, Frame, Key, Margin, Panel, Ui};
 
 use crate::config::{self, Draft, Settings};
 use crate::diff::{Diff, Kind};
+use crate::forge::{Checks, Host, NewPr, Prs};
 use crate::git::{
     Branch, Canceller, Change, Commit, Entry, ErrorKind, GitError, Operation, Partial, Repo, RepoPath, Status,
     missing_from_merge,
@@ -37,6 +39,10 @@ const WATCHED_POLL: Duration = Duration::from_secs(30);
 const AUTO_FETCH: Duration = Duration::from_secs(10 * 60);
 /// Un serveur muet ne doit pas bloquer les autres opérations.
 const AUTO_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Pendant que la CI de la PR actuelle tourne.
+const PR_POLL: Duration = Duration::from_secs(30);
+/// Au retour dans la fenêtre, une liste plus récente n'est pas relue.
+const PR_FRESH: Duration = Duration::from_secs(60);
 /// Au-delà, un dossier manque sans doute dans le .gitignore.
 const MANY_UNTRACKED: usize = 1000;
 
@@ -145,6 +151,11 @@ struct Open {
     amend: bool,
     /// Brouillon mis de côté pendant la modification du dernier commit.
     amend_backup: Option<Draft>,
+    host: Option<Host>,
+    prs: Option<Result<Prs, GitError>>,
+    prs_asked: Instant,
+    /// PR en cours de rédaction, et sa branche.
+    pr_form: Option<(String, NewPr)>,
     watcher: Option<Watcher>,
     fs_changed: bool,
 }
@@ -178,6 +189,10 @@ impl Open {
             scroll_commit_to_selected: false,
             amend: false,
             amend_backup: None,
+            host: None,
+            prs: None,
+            prs_asked: Instant::now(),
+            pr_form: None,
             watcher,
             fs_changed: false,
         }
@@ -351,6 +366,10 @@ enum Action {
     Merge(String),
     AbortMerge,
     UndoCommit(String),
+    LoadPrs,
+    AskPr,
+    CreatePr,
+    CheckoutPr(u32),
     Ignore(String),
     ShowRepos(bool),
     RefreshOverview,
@@ -487,6 +506,13 @@ impl RapidGit {
         }
     }
 
+    fn load_prs(&mut self) {
+        if let Some(open) = &mut self.open {
+            open.prs_asked = Instant::now();
+            self.worker.prs(self.session, &open.repo);
+        }
+    }
+
     fn start(&mut self, job: Job) {
         if self.running.is_some() {
             return;
@@ -530,6 +556,7 @@ impl RapidGit {
                             self.show_repos = false;
                             self.search = Search::default();
                             self.refresh(true);
+                            self.load_prs();
                         }
                         Err(e) => {
                             self.set_error(e, None);
@@ -542,11 +569,14 @@ impl RapidGit {
                 Event::Status { session, result, took } if session == self.session => {
                     self.status_pending = false;
                     self.last_status = Instant::now();
+                    let mut moved = false;
                     if let Some(open) = &mut self.open {
                         open.status_time = took;
                         match result {
                             Ok(status) => {
                                 open.status_error = None;
+                                let at = |s: &Status| (s.branch.clone(), s.upstream.clone());
+                                moved = open.loaded && at(&open.status) != at(&status);
                                 open.set_status(status);
                                 if open.status.operation != Operation::None {
                                     open.stop_amend(&mut self.drafts);
@@ -554,6 +584,9 @@ impl RapidGit {
                             }
                             Err(e) => open.status_error = Some(e.message),
                         }
+                    }
+                    if moved {
+                        self.load_prs();
                     }
                     // Le contenu peut changer sans que le statut change ; le
                     // fil du diff ne refait le calcul que si le fichier a bougé.
@@ -640,6 +673,26 @@ impl RapidGit {
                         }
                     }
                 }
+                Event::Prs { session, host, result } if session == self.session => {
+                    if let Some(open) = &mut self.open {
+                        open.host = host;
+                        // Une relecture ratée ne vide pas une liste déjà là.
+                        if result.is_ok() || !matches!(open.prs, Some(Ok(_))) {
+                            open.prs = Some(result);
+                        }
+                    }
+                }
+                Event::PrDraft { session, base, result } if session == self.session => {
+                    if let Some(open) = &mut self.open
+                        && let Some((_, form)) = &mut open.pr_form
+                        && let Ok((title, body)) = result
+                        && form.base == base
+                        && form.title.is_empty()
+                        && form.body.is_empty()
+                    {
+                        (form.title, form.body) = (title, body);
+                    }
+                }
                 Event::Overview { path, result } => {
                     self.overview.insert(path, result);
                 }
@@ -673,10 +726,15 @@ impl RapidGit {
                     self.drafts_changed = Some(Instant::now());
                 }
                 if let Some(open) = &mut self.open
-                    && matches!(kind, JobKind::Switch | JobKind::Pull | JobKind::Merge)
+                    && matches!(kind, JobKind::Switch | JobKind::Pull | JobKind::Merge | JobKind::CheckoutPr)
                 {
                     // Le dernier commit n'est plus celui que l'on modifiait.
                     open.stop_amend(&mut self.drafts);
+                }
+                if let Some(open) = &mut self.open
+                    && kind == JobKind::CreatePr
+                {
+                    open.pr_form = None;
                 }
                 if kind == JobKind::FetchAll {
                     self.worker.overview(&self.recents);
@@ -695,9 +753,12 @@ impl RapidGit {
             if open.history_loaded && !matches!(kind, JobKind::Ignore | JobKind::Discard | JobKind::Stash) {
                 self.worker.log(self.session, &open.repo);
             }
-            if matches!(kind, JobKind::Switch | JobKind::CreateBranch | JobKind::DeleteBranch | JobKind::Fetch | JobKind::Pull | JobKind::Merge) {
+            if matches!(kind, JobKind::Switch | JobKind::CreateBranch | JobKind::DeleteBranch | JobKind::Fetch | JobKind::Pull | JobKind::Merge | JobKind::CheckoutPr) {
                 self.worker.branches(self.session, &open.repo);
             }
+        }
+        if matches!(kind, JobKind::Fetch | JobKind::AutoFetch | JobKind::Pull | JobKind::Push | JobKind::CreatePr) {
+            self.load_prs();
         }
         self.refresh(true);
     }
@@ -723,6 +784,12 @@ impl RapidGit {
         if !focused || self.status_pending || self.running.is_some() || self.opening {
             return;
         }
+        let since = open.prs_asked.elapsed();
+        let checking = matches!(&open.prs, Some(Ok(prs)) if prs.current().is_some_and(|pr| pr.checks == Checks::Running));
+        let load_prs = open.host.is_some() && (checking && since >= PR_POLL || gained && since >= PR_FRESH);
+        if checking && !load_prs {
+            ctx.request_repaint_after(PR_POLL.saturating_sub(since));
+        }
         let watched = open.watcher.is_some();
         let has_upstream = open.status.upstream.is_some();
         let interval = if watched { WATCHED_POLL } else { MIN_POLL.max(open.status_time * 10) };
@@ -736,6 +803,9 @@ impl RapidGit {
             ctx.request_repaint_after(min_gap - elapsed);
         } else {
             ctx.request_repaint_after(interval - elapsed);
+        }
+        if load_prs {
+            self.load_prs();
         }
         if self.settings.auto_fetch && has_upstream && self.running.is_none() {
             let since = self.last_fetch.elapsed();
@@ -898,6 +968,23 @@ impl RapidGit {
             Action::Merge(name) => self.start(Job::Merge(name)),
             Action::AbortMerge => self.start(Job::AbortMerge),
             Action::UndoCommit(id) => self.start(Job::UndoCommit(id)),
+            Action::LoadPrs => self.load_prs(),
+            Action::AskPr => {
+                let Some(open) = &mut self.open else { return };
+                let (Some(branch), Some(Ok(prs))) = (&open.status.branch, &open.prs) else { return };
+                // Après un échec, le texte déjà écrit est toujours là.
+                if open.pr_form.as_ref().is_none_or(|(b, _)| b != branch) {
+                    open.pr_form = Some((branch.clone(), NewPr { base: prs.base.clone(), ..Default::default() }));
+                    self.worker.pr_draft(self.session, &open.repo, prs.base.clone());
+                }
+                self.dialog = Some(Dialog::NewPr);
+            }
+            Action::CreatePr => {
+                if let Some((_, pr)) = self.open.as_ref().and_then(|o| o.pr_form.clone()) {
+                    self.start(Job::CreatePr(pr));
+                }
+            }
+            Action::CheckoutPr(number) => self.start(Job::CheckoutPr(number)),
             Action::Ignore(pattern) => self.start(Job::Ignore(pattern)),
             Action::ShowRepos(on) => {
                 self.show_repos = on;

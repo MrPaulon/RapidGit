@@ -11,6 +11,7 @@ pub enum Icon {
     Close,
     Dots,
     Down,
+    PullRequest,
     Refresh,
     Search,
     Up,
@@ -49,6 +50,14 @@ pub fn paint_icon(painter: &Painter, center: Pos2, size: f32, icon: Icon, color:
         Icon::Down => {
             line(&[(8.0, 3.0), (8.0, 12.5)]);
             line(&[(4.5, 9.0), (8.0, 12.5), (11.5, 9.0)]);
+        }
+        Icon::PullRequest => {
+            ring(4.0, 3.5, 1.7);
+            ring(4.0, 12.5, 1.7);
+            ring(12.0, 12.5, 1.7);
+            line(&[(4.0, 5.2), (4.0, 10.8)]);
+            line(&[(12.0, 10.8), (12.0, 5.0), (10.8, 3.8), (8.0, 3.8)]);
+            line(&[(9.8, 1.8), (7.8, 3.8), (9.8, 5.8)]);
         }
         Icon::Refresh => {
             let arc: Vec<(f32, f32)> = (0..=24)

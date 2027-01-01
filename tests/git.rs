@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rapidgit::diff::Kind;
+#[cfg(unix)]
+use rapidgit::forge::{Checks, Gh, NewPr};
 use rapidgit::git::*;
 
 fn sh(dir: &Path, args: &[&str]) -> String {
@@ -615,4 +617,73 @@ fn fusionner_une_branche() {
     assert_eq!(repo.merge("autre").unwrap_err().kind, ErrorKind::Conflict);
     let st = repo.status(false).unwrap();
     assert_eq!((st.operation, st.merge_source(), st.unresolved()), (Operation::Merge, Some("autre"), 1));
+}
+
+#[test]
+fn proposer_le_texte_d_une_pr() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, _) = pair(t.path());
+    let repo = Repo::open(&a).unwrap();
+    repo.create_branch("moi/ajout-de_tri").unwrap();
+    let empty = (String::new(), String::new());
+    assert_eq!(repo.describe_pr("main").unwrap(), empty);
+    assert_eq!(repo.describe_pr("inconnue").unwrap(), empty);
+    fs::write(a.join("f.txt"), "2\n").unwrap();
+    commit_all(&repo, "un\n\ndétail");
+    assert_eq!(repo.describe_pr("main").unwrap(), ("un".to_owned(), "détail".to_owned()));
+    fs::write(a.join("f.txt"), "3\n").unwrap();
+    commit_all(&repo, "deux");
+    assert_eq!(repo.describe_pr("main").unwrap(), ("Ajout de tri".to_owned(), "- un\n- deux".to_owned()));
+}
+
+/// Un faux `gh` : le vrai créerait de vraies PR.
+#[cfg(unix)]
+#[test]
+fn pull_requests() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(&t.path().join("depot"));
+    let dir = &repo.root;
+    fs::write(dir.join("f.txt"), "1\n").unwrap();
+    commit_all(&repo, "premier");
+    repo.create_branch("tri").unwrap();
+    sh(dir, &["remote", "add", "origin", "git@github.com:Moi/projet.git"]);
+    let track = |merge: &str| {
+        sh(dir, &["config", "branch.tri.remote", "origin"]);
+        sh(dir, &["config", "branch.tri.merge", merge]);
+    };
+    let program = t.path().join("gh");
+    let script = r#"#!/bin/sh
+for a in "$@"; do printf '[%s]' "$a"; done >> "$0.log"
+case "$1 $2" in
+"pr list")
+  printf '7\037https://x/7\037tri\037autrui\037lea\037false\037FAILURE\037Tri homonyme\n'
+  printf '8\037https://x/8\037tri\037moi\037moi\037true\037SUCCESS,PENDING\037Trier "tout"\n' ;;
+"repo view") echo main ;;
+"pr create") echo "GraphQL: No commits between main and tri" >&2; exit 1 ;;
+esac
+"#;
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let gh = Gh(program.clone().into());
+    let c = Canceller::default();
+
+    let prs = gh.list(&repo, &c).unwrap();
+    assert_eq!((prs.open.len(), prs.current, prs.base.as_str()), (2, None, "main"));
+    track("refs/heads/tri");
+    let prs = gh.list(&repo, &c).unwrap();
+    let pr = prs.current().unwrap();
+    assert_eq!((pr.number, pr.draft, pr.checks, pr.title.as_str()), (8, true, Checks::Running, "Trier \"tout\""));
+    track("refs/pull/7/head");
+    assert_eq!(gh.list(&repo, &c).unwrap().current, Some(7));
+
+    fs::remove_file(t.path().join("gh.log")).unwrap();
+    gh.checkout(&repo, 8, &c).unwrap();
+    let new = NewPr { base: "main".into(), title: "-x".into(), body: "a\nb".into(), draft: true };
+    assert!(gh.create(&repo, &new, &c).unwrap_err().starts_with("Cette branche n'a aucun commit"));
+    let log = fs::read_to_string(t.path().join("gh.log")).unwrap();
+    assert_eq!(log, "[pr][checkout][8][pr][create][--base=main][--title=-x][--body=a\nb][--draft]");
+
+    let missing = Gh(t.path().join("absent").into());
+    assert_eq!(missing.list(&repo, &c).unwrap_err().kind, ErrorKind::Missing);
 }

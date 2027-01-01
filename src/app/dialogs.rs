@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, Align, Button, Frame, Id, Key, Layout, Margin, Modal, RichText, ScrollArea, TextEdit, Ui, vec2};
 
+use super::pulls::new_pr;
 use super::theme::palette;
 use super::widgets::{Look, button, search_field};
 use super::{Action, RapidGit};
@@ -15,6 +16,8 @@ pub enum Dialog {
     /// Choix de la branche à fusionner dans l'actuelle.
     Merge { filter: String, name: Option<String> },
     AbortMerge,
+    /// Son contenu est dans `Open::pr_form`.
+    NewPr,
 }
 
 impl RapidGit {
@@ -25,6 +28,8 @@ impl RapidGit {
         let conflicts = self.open.as_ref().map_or(0, |o| {
             o.status.entries.iter().filter(|e| e.change == Change::Conflicted).count()
         });
+        let form = self.open.as_mut().and_then(|o| o.pr_form.take());
+        let (form_branch, mut form) = form.unzip();
         let (branches, dirty) = match (&self.open, &*dialog) {
             (Some(o), Dialog::Merge { .. }) => (&o.branches[..], !o.status.entries.is_empty()),
             _ => (&[][..], false),
@@ -160,6 +165,10 @@ impl RapidGit {
                         Choice::Wait => {}
                     }
                 }
+                Dialog::NewPr => match &mut form {
+                    Some(form) => close = new_pr(ui, &branch, form, actions),
+                    None => close = true,
+                },
                 Dialog::AbortMerge => {
                     ui.heading("Abandonner la fusion ?");
                     ui.add_space(6.0);
@@ -180,6 +189,9 @@ impl RapidGit {
                 }
             }
         });
+        if let Some(open) = &mut self.open {
+            open.pr_form = form_branch.zip(form);
+        }
         if close || response.should_close() {
             self.dialog = None;
         }
@@ -187,13 +199,13 @@ impl RapidGit {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Choice {
+pub(super) enum Choice {
     Wait,
     Confirm,
     Cancel,
 }
 
-fn choices(ui: &mut Ui, look: Look, enabled: bool, confirm: &str, cancel: &str) -> Choice {
+pub(super) fn choices(ui: &mut Ui, look: Look, enabled: bool, confirm: &str, cancel: &str) -> Choice {
     ui.add_space(12.0);
     let size = vec2(ui.available_width(), 32.0);
     let row = ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {

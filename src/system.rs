@@ -63,3 +63,24 @@ pub fn reveal(path: &Path) {
     };
     launch(cmd);
 }
+
+/// Ouvre une page dans le navigateur. Seules les adresses web sont acceptées.
+pub fn open_url(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    #[cfg(windows)]
+    let cmd = {
+        // `explorer` ouvrirait un dossier dès que l'adresse contient « ? ».
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler").arg(url);
+        c
+    };
+    #[cfg(not(windows))]
+    let cmd = {
+        let mut c = Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
+        c.arg(url);
+        c
+    };
+    launch(cmd);
+}

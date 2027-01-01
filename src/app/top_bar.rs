@@ -17,7 +17,14 @@ impl RapidGit {
         let p = palette(ui);
         ui.horizontal_centered(|ui| {
             let repos_view = self.show_repos || self.open.is_none();
-            let room = if repos_view { 260.0 } else { (ui.available_width() - 420.0) / 2.0 - 70.0 };
+            let has_prs = self.open.as_ref().is_some_and(|o| o.host.is_some());
+            let compact = ui.available_width() < 1000.0;
+            let taken = match (has_prs, compact) {
+                (false, _) => 420.0,
+                (true, true) => 465.0,
+                (true, false) => 620.0,
+            };
+            let room = if repos_view { 260.0 } else { (ui.available_width() - taken) / 2.0 - 70.0 };
             let max_width = room.clamp(80.0, 260.0);
             let (label, value) = match &self.open {
                 Some(o) if !self.show_repos => ("Dépôt", repo_name(&o.repo.root)),
@@ -44,6 +51,9 @@ impl RapidGit {
                 let (rect, _) = ui.allocate_exact_size(vec2(1.0, 24.0), Sense::hover());
                 ui.painter().rect_filled(rect, 0.0, p.line);
                 self.branch_menu(ui, max_width, actions);
+                if has_prs {
+                    self.pr_menu(ui, (compact, max_width), actions);
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(r) = self.running.as_ref().filter(|r| r.kind != JobKind::Commit) {

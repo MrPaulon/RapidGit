@@ -36,6 +36,10 @@ bureau (X11 ou Wayland, OpenGL, fontconfig, GTK 3).
 - mettre de côté et réappliquer les changements (stash) ;
 - fetch, pull, push, publication d'une nouvelle branche, push forcé protégé
   (`--force-with-lease --force-if-includes`), annulation, fetch automatique toutes les 10 minutes ;
+- **pull requests** GitHub : celle de la branche et l'état de sa CI, création,
+  passage sur la branche d'une autre. Il faut [GitHub CLI](https://cli.github.com)
+  connecté (`gh auth login`) ; sans lui, et sur GitLab ou Bitbucket, la page de
+  création s'ouvre dans le navigateur ;
 - **fusions** : fusionner une branche, fichiers à corriger regroupés, commit de fusion une fois les
   conflits réglés, ou abandon de la fusion ;
 - en cas d'erreur, la suite logique est proposée : pull après un push refusé,
@@ -69,10 +73,11 @@ terminal (pinentry-mac sous macOS, ou un agent déjà déverrouillé).
 | `src/highlight.rs` | Coloration syntaxique (syntect), hors du fil de l'interface |
 | `src/worker.rs` | Fils de travail, pour ne jamais bloquer l'interface |
 | `src/watch.rs` | Surveillance des fichiers du dépôt |
+| `src/forge.rs` | Pull requests, par GitHub CLI |
 | `src/config.rs` | Dépôts récents, brouillons, réglages |
 | `src/system.rs` | Ouvrir un fichier, l'afficher dans le gestionnaire de fichiers |
 | `src/icon.rs` | Icône dessinée par le code |
-| `src/app/` | Interface : `mod.rs` (état et actions), `top_bar.rs`, `sidebar.rs`, `main_view.rs`, `history.rs`, `repos.rs`, `diff_view.rs`, `dialogs.rs`, `widgets.rs`, `icons.rs`, `theme.rs` |
+| `src/app/` | Interface : `mod.rs` (état et actions), `top_bar.rs`, `sidebar.rs`, `main_view.rs`, `history.rs`, `repos.rs`, `diff_view.rs`, `dialogs.rs`, `pulls.rs`, `widgets.rs`, `icons.rs`, `theme.rs` |
 | `assets/fonts/` | IBM Plex Sans et Mono, intégrées à l'exécutable (licence OFL) |
 
 Choix faits pour la vitesse :
