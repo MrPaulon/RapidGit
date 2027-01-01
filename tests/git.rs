@@ -948,3 +948,45 @@ fn choisir_un_stash() {
     assert_eq!(left.len(), 1);
     assert_eq!(repo.show_stash(&left[0].id).unwrap().added, 1);
 }
+
+#[test]
+fn historique_et_blame_d_un_fichier() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(t.path());
+    let write = |name: &str, text: &str| fs::write(t.path().join(name), text).unwrap();
+    write("vieux.txt", "un\ndeux\ntrois\nquatre\n");
+    commit_all(&repo, "crée");
+    sh(t.path(), &["mv", "vieux.txt", "été.txt"]);
+    commit_all(&repo, "renomme");
+    write("autre.txt", "x\n");
+    commit_all(&repo, "sans rapport");
+    write("été.txt", "un\nDEUX\ntrois\nquatre\n");
+    write("autre.txt", "y\n");
+    commit_all(&repo, "change");
+    write("été.txt", "un\nDEUX\ntrois\nquatre\ncinq\n");
+
+    let path = RepoPath("été.txt".as_bytes().to_vec());
+    let log = repo.log(&Scope::File(path.clone()), 10).unwrap();
+    let seen: Vec<_> = log.iter().map(|c| (c.summary.as_str(), c.path.as_ref().unwrap().display())).collect();
+    let expected = [("change", "été.txt"), ("renomme", "été.txt"), ("crée", "vieux.txt")];
+    assert_eq!(seen, expected.map(|(s, p)| (s, p.to_owned())));
+
+    let show = |i: usize| repo.show_file(&log[i].id, log[i].path.as_ref().unwrap()).unwrap();
+    let (message, diff) = show(0);
+    assert_eq!((message.as_str(), diff.files.len(), diff.added, diff.removed), ("change", 1, 1, 1));
+    let (_, renamed) = show(1);
+    assert_eq!((renamed.added, renamed.removed), (0, 0));
+    assert_eq!(show(2).1.added, 4);
+
+    let (text, blame) = repo.blame(&path).unwrap();
+    assert_eq!(text.lines.iter().map(|l| text.full_text(l)).collect::<Vec<_>>(), ["un", "DEUX", "trois", "quatre", "cinq"]);
+    let origin: Vec<&str> = blame.lines.iter().map(|&n| blame.commits[n].id.as_str()).collect();
+    let (change, create) = (log[0].id.as_str(), log[2].id.as_str());
+    assert_eq!(origin, [create, change, create, create, ""]);
+    assert_eq!(blame.commits[blame.lines[0]].summary, "crée");
+    assert_eq!(blame.commits[blame.lines[0]].author, "Test");
+
+    fs::remove_file(t.path().join("été.txt")).unwrap();
+    assert_eq!(repo.blame(&path).unwrap().1.lines.len(), 4);
+    assert!(repo.blame(&RepoPath(b"absent".to_vec())).is_err());
+}

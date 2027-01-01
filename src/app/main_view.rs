@@ -10,7 +10,7 @@ use super::widgets::{
     Look, centered_message, count, dots_menu, hover_name, icon_button, line_counts, low_button, path_job, search_field,
 };
 use super::{Action, RapidGit, Tab, op_name};
-use crate::git::{Change, Operation};
+use crate::git::{Change, Operation, RepoPath};
 
 const HEADER_MARGIN: Margin = Margin { left: 16, right: 10, top: 0, bottom: 0 };
 
@@ -18,6 +18,7 @@ impl RapidGit {
     pub(super) fn main_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         self.update_search();
         match self.open.as_ref().map(|o| o.tab) {
+            Some(Tab::History) if self.open.as_ref().is_some_and(|o| o.blame) => self.blame_view(ui, actions),
             Some(Tab::History) => self.commit_view(ui, actions),
             Some(Tab::Stash) => self.stash_view(ui, actions),
             Some(Tab::Changes) => self.changes_view(ui, actions),
@@ -85,7 +86,7 @@ impl RapidGit {
     }
 
     /// Le diff lu en entier (commit, stash), une fois son en-tête dessiné.
-    pub(super) fn shown_diff(&mut self, ui: &mut Ui) {
+    pub(super) fn shown_diff(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = palette(ui);
         let Some(open) = &mut self.open else { return };
         let Some((_, shown)) = &open.shown else { return };
@@ -104,8 +105,19 @@ impl RapidGit {
             excluded: None,
             search: &needle,
             current_match: current.filter(|_| self.search.open),
+            blame: shown.blame.as_ref(),
+            file_menu: true,
         };
-        show_diff(ui, &shown.diff, &opts, p);
+        match show_diff(ui, &shown.diff, &opts, p) {
+            Some(DiffClick::FileHistory { line, blame }) => {
+                let name = shown.diff.full_text(&shown.diff.lines[line]);
+                actions.push(Action::FileHistory { path: RepoPath(name.as_bytes().to_vec()), blame });
+            }
+            Some(DiffClick::Commit(n)) => {
+                actions.extend(shown.blame.as_ref().map(|b| Action::SelectCommit(b.commits[n].id.clone())));
+            }
+            _ => {}
+        }
     }
 
     fn changes_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -211,10 +223,12 @@ impl RapidGit {
             excluded,
             search: &needle,
             current_match: current.filter(|_| self.search.open),
+            blame: None,
+            file_menu: false,
         };
         match show_diff(ui, diff, &opts, p) {
             Some(DiffClick::Resolve(index, side)) if idle => actions.push(Action::Resolve { index, side }),
-            Some(DiffClick::Resolve(..)) => {}
+            Some(DiffClick::Resolve(..) | DiffClick::Commit(_) | DiffClick::FileHistory { .. }) => {}
             Some(DiffClick::Line(i)) => actions.push(Action::ToggleLines(vec![i])),
             Some(DiffClick::Hunk(i)) => actions.push(Action::ToggleLines(diff.hunk_changes(i).collect())),
             None => {}

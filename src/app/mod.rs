@@ -163,6 +163,8 @@ struct Open {
     history_loaded: bool,
     history_read: bool,
     commit_selected: Option<String>,
+    /// Dans l'historique d'un fichier : montrer qui a écrit chaque ligne.
+    blame: bool,
     stashes: Vec<Stash>,
     stash_selected: Option<String>,
     /// Le commit ou le stash lu en dernier.
@@ -207,6 +209,7 @@ impl Open {
             history_loaded: false,
             history_read: false,
             commit_selected: None,
+            blame: false,
             stashes: Vec::new(),
             stash_selected: None,
             shown: None,
@@ -363,7 +366,16 @@ impl Open {
     fn target(&self) -> Option<Target> {
         match self.tab {
             Tab::Changes => None,
-            Tab::History => self.commit_selected.clone().map(Target::Commit),
+            Tab::History => {
+                let path = match &self.scope {
+                    Scope::File(path) if self.blame => return Some(Target::Blame(path.clone())),
+                    Scope::File(path) => Some(path),
+                    _ => None,
+                };
+                let id = self.commit_selected.clone()?;
+                let known = self.history.iter().find(|c| c.id == id).and_then(|c| c.path.as_ref());
+                Some(Target::Commit { path: path.map(|path| known.unwrap_or(path).clone()), id })
+            }
             Tab::Stash => self.stash_selected.clone().map(Target::Stash),
         }
     }
@@ -413,6 +425,9 @@ enum Action {
     Revert(String),
     /// Montre l'historique de la branche actuelle ou d'une autre.
     History(Scope),
+    FileHistory { path: RepoPath, blame: bool },
+    /// Montre le commit entier dans l'historique de la branche.
+    WholeCommit(String),
     LoadPrs,
     AskPr,
     CreatePr,
@@ -578,6 +593,7 @@ impl RapidGit {
             open.history.clear();
             open.history_read = false;
             open.commit_selected = None;
+            open.blame = false;
             open.shown = None;
             self.search.stale = true;
             self.load_history();
@@ -677,6 +693,9 @@ impl RapidGit {
                     // Le contenu peut changer sans que le statut change ; le
                     // fil du diff ne refait le calcul que si le fichier a bougé.
                     self.request_diff(false);
+                    if self.open.as_ref().is_some_and(|o| matches!(o.target(), Some(Target::Blame(_)))) {
+                        self.request_show();
+                    }
                 }
                 Event::Diff { session, entry, result, took } if session == self.session => {
                     if let Some(open) = &mut self.open
@@ -745,8 +764,8 @@ impl RapidGit {
                                     && let Some(first) = open.history.first()
                                 {
                                     open.commit_selected = Some(first.id.clone());
-                                    self.request_show();
                                 }
+                                self.show_target();
                             }
                             Err(e) => {
                                 self.error = Some((e, None));
@@ -1078,8 +1097,9 @@ impl RapidGit {
             }
             Action::SelectCommit(id) => {
                 if let Some(open) = &mut self.open
-                    && open.commit_selected.as_ref() != Some(&id)
+                    && (open.blame || open.commit_selected.as_ref() != Some(&id))
                 {
+                    open.blame = false;
                     open.commit_selected = Some(id);
                     open.scroll_diff_to_top = true;
                     self.search.stale = true;
@@ -1151,6 +1171,23 @@ impl RapidGit {
             Action::History(scope) => {
                 self.show_scope(scope);
                 self.apply(Action::Tab(Tab::History));
+            }
+            Action::FileHistory { path, blame } => {
+                self.show_scope(Scope::File(path));
+                if let Some(open) = &mut self.open {
+                    open.blame = blame;
+                    open.scroll_diff_to_top = true;
+                }
+                self.apply(Action::Tab(Tab::History));
+            }
+            Action::WholeCommit(id) => {
+                self.show_scope(Scope::Head);
+                if let Some(open) = &mut self.open {
+                    open.commit_selected = Some(id);
+                    open.scroll_commit_to_selected = true;
+                    open.scroll_diff_to_top = true;
+                }
+                self.show_target();
             }
             Action::UndoCommit(id) => self.start(Job::UndoCommit(id)),
             Action::LoadPrs => self.load_prs(),
@@ -1649,5 +1686,34 @@ mod tests {
         app.apply(Action::StashDrop(last));
         wait(&mut app, |a| a.running.is_none() && open(a).stashes.is_empty());
         assert_eq!(open(&app).tab, Tab::Changes);
+    }
+
+    #[test]
+    fn du_blame_au_commit_entier() {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = app(t.path());
+        for n in ["1", "2"] {
+            std::fs::write(t.path().join("f"), format!("{n}\n")).unwrap();
+            std::fs::write(t.path().join("g"), format!("{n}\n")).unwrap();
+            git(t.path(), &["add", "."]);
+            git(t.path(), &["commit", "-q", "-m", n]);
+        }
+        refresh(&mut app);
+        let path = RepoPath(b"f".to_vec());
+        app.apply(Action::FileHistory { path: path.clone(), blame: true });
+        let files = |a: &RapidGit| open(a).current_diff().map(|d| d.files.len());
+        wait(&mut app, |a| open(a).history.len() == 2 && files(a) == Some(0));
+        let (target, shown) = open(&app).shown.as_ref().unwrap();
+        assert_eq!(*target, Target::Blame(path.clone()));
+        let blame = shown.blame.as_ref().unwrap();
+        let id = blame.commits[blame.lines[0]].id.clone();
+        assert_eq!(id, open(&app).history[0].id);
+
+        app.apply(Action::SelectCommit(id.clone()));
+        wait(&mut app, |a| files(a) == Some(1));
+        assert_eq!(open(&app).target(), Some(Target::Commit { id: id.clone(), path: Some(path) }));
+        app.apply(Action::WholeCommit(id.clone()));
+        wait(&mut app, |a| open(a).history.len() == 3 && files(a) == Some(2));
+        assert_eq!(open(&app).commit_selected, Some(id));
     }
 }

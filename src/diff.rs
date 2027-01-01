@@ -129,6 +129,15 @@ impl Diff {
 
     /// Fichier entièrement nouveau : toutes les lignes sont ajoutées.
     pub fn from_new_file(bytes: &[u8]) -> Self {
+        Self::whole_file(bytes, Kind::Added)
+    }
+
+    /// Un fichier tel quel, sans changement.
+    pub fn from_file(bytes: &[u8]) -> Self {
+        Self::whole_file(bytes, Kind::Context)
+    }
+
+    fn whole_file(bytes: &[u8], kind: Kind) -> Self {
         if bytes.is_empty() {
             return Diff::message("Fichier vide.");
         }
@@ -138,7 +147,7 @@ impl Diff {
         let mut diff = Diff { text: String::from_utf8_lossy(bytes).into_owned(), ..Default::default() };
         let text = std::mem::take(&mut diff.text);
         for (i, (start, end)) in line_spans(&text).enumerate() {
-            diff.push(Kind::Added, 0, i as u32 + 1, start, end);
+            diff.push(kind, 0, i as u32 + 1, start, end);
         }
         diff.text = text;
         diff

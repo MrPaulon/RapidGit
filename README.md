@@ -36,6 +36,8 @@ bureau (X11 ou Wayland, OpenGL, fontconfig, GTK 3).
 - **historique** : commits à pousser d'un côté, déjà poussés de l'autre, avec le
   message et le diff de chacun ; annuler le dernier s'il n'est pas poussé,
   défaire un commit (revert), créer une branche ou un tag dessus ;
+- **historique d'un fichier**, renommages compris, et auteur de chaque ligne
+  (blame) : depuis le menu du fichier, dans les changements ou dans un commit ;
 - **cherry-pick** : clic droit sur une branche, « Voir ses commits », puis
   reprendre celui que tu veux ;
 - mettre de côté les changements (stash), voir le contenu de chaque stash,

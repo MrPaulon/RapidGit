@@ -11,7 +11,7 @@ use eframe::egui;
 use crate::conflict::Side;
 use crate::diff::Diff;
 use crate::forge::{Gh, Host, NewPr, Prs, RemoteRepo, Site};
-use crate::git::{self, Branch, Canceller, Commit, Entry, Fingerprint, GitError, Operation, Partial, Repo, RepoPath, Result, Scope, Stash, Status, Take};
+use crate::git::{self, Blame, Branch, Canceller, Commit, Entry, Fingerprint, GitError, Operation, Partial, Repo, RepoPath, Result, Scope, Stash, Status, Take};
 use crate::highlight;
 
 /// Nombre de commits lus pour l'historique.
@@ -243,22 +243,32 @@ struct DiffRequest {
 /// Ce que l'on lit en entier, hors des changements en cours.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
-    Commit(String),
+    /// `path` : seulement ce fichier, tel qu'il s'appelait alors.
+    Commit { id: String, path: Option<RepoPath> },
     Stash(String),
+    Blame(RepoPath),
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Shown {
     pub message: String,
     pub diff: Diff,
+    pub blame: Option<Blame>,
 }
 
 impl Shown {
     fn read(repo: &Repo, target: &Target) -> Result<Shown> {
         Ok(match target {
-            Target::Commit(id) => {
-                let (message, diff) = repo.show(id)?;
-                Shown { message, diff }
+            Target::Commit { id, path } => {
+                let (message, diff) = match path {
+                    Some(path) => repo.show_file(id, path)?,
+                    None => repo.show(id)?,
+                };
+                Shown { message, diff, ..Default::default() }
+            }
+            Target::Blame(path) => {
+                let (diff, blame) = repo.blame(path)?;
+                Shown { diff, blame: Some(blame), ..Default::default() }
             }
             Target::Stash(id) => Shown { diff: repo.show_stash(id)?, ..Default::default() },
         })
@@ -367,7 +377,8 @@ impl Worker {
             while let Some(r) = latest(&show_rx) {
                 let mut result = Shown::read(&r.repo, &r.target);
                 if let (Ok(shown), Some(dark)) = (&mut result, r.highlight) {
-                    highlight::highlight(&mut shown.diff, "", dark);
+                    let name = if let Target::Blame(path) = &r.target { path.display() } else { String::new() };
+                    highlight::highlight(&mut shown.diff, &name, dark);
                 }
                 o.send(Event::Show { session: r.session, target: r.target, result });
             }

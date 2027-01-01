@@ -172,6 +172,26 @@ pub enum Scope {
     Head,
     /// Ceux d'une autre branche, sans équivalent dans l'actuelle.
     Branch { name: String, remote: bool },
+    /// Ceux qui ont touché ce fichier, renommages compris.
+    File(RepoPath),
+}
+
+/// Qui a écrit chaque ligne d'un fichier.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Blame {
+    pub commits: Vec<BlameCommit>,
+    /// Pour chaque ligne, son rang dans `commits`.
+    pub lines: Vec<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlameCommit {
+    /// Vide si la ligne n'est pas encore committée.
+    pub id: String,
+    pub author: String,
+    /// Secondes depuis 1970.
+    pub time: i64,
+    pub summary: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -240,6 +260,8 @@ pub struct Commit {
     /// Absent de toutes les branches distantes.
     pub local_only: bool,
     pub tags: Vec<String>,
+    /// Nom du fichier à ce moment-là, dans l'historique d'un fichier.
+    pub path: Option<RepoPath>,
 }
 
 /// Des changements mis de côté.
@@ -942,22 +964,31 @@ impl Repo {
             "-z",
             &format!("-n{limit}"),
             "--date=format-local:%Y-%m-%d %H:%M",
-            "--format=%H%x1f%h%x1f%an%x1f%at%x1f%ad%x1f%D%x1f%s",
+            "--format=%x1e%H%x1f%h%x1f%an%x1f%at%x1f%ad%x1f%D%x1f%s",
         ]);
-        if let Scope::Branch { name, remote } = scope {
-            let kind = if *remote { "remotes" } else { "heads" };
-            cmd.args(["--right-only", "--cherry-pick", &format!("HEAD...refs/{kind}/{name}"), "--"]);
+        match scope {
+            Scope::Head => {}
+            Scope::Branch { name, remote } => {
+                let kind = if *remote { "remotes" } else { "heads" };
+                cmd.args(["--right-only", "--cherry-pick", &format!("HEAD...refs/{kind}/{name}"), "--"]);
+            }
+            Scope::File(path) => {
+                cmd.args(["--follow", "--name-only", "--"]).arg(path.to_os());
+            }
         }
         let out = run(cmd, None)?;
         // Les commits qu'aucune branche distante ne contient encore.
         let local: HashSet<String> = run(self.git(&["rev-list", "HEAD", "--not", "--remotes"]), None)
             .map(|o| String::from_utf8_lossy(&o).lines().map(str::to_owned).collect())
             .unwrap_or_default();
-        let text = String::from_utf8_lossy(&out);
-        Ok(text
-            .split('\0')
+        Ok(out
+            .split(|&b| b == 0x1e)
             .filter_map(|rec| {
-                let f: Vec<&str> = rec.trim_start_matches('\n').split('\x1f').collect();
+                // Le commit, puis les noms de fichiers s'ils sont demandés.
+                let mut parts = rec.split(|&b| b == 0);
+                let text = String::from_utf8_lossy(parts.next()?);
+                let path = parts.next().map(|p| p.strip_prefix(b"\n").unwrap_or(p)).filter(|p| !p.is_empty());
+                let f: Vec<&str> = text.split('\x1f').collect();
                 let [id, short, author, time, date, refs, summary] = f[..] else { return None };
                 let tag = |r: &str| Some(r.strip_prefix("tag: ")?.trim_start_matches("refs/tags/").to_owned());
                 Some(Commit {
@@ -969,9 +1000,36 @@ impl Repo {
                     time: time.parse().unwrap_or(0),
                     date: date.to_owned(),
                     summary: summary.to_owned(),
+                    path: path.map(|p| RepoPath(p.to_vec())),
                 })
             })
             .collect())
+    }
+
+    /// Le fichier sur le disque, ou celui du dernier commit s'il n'y est plus.
+    pub fn blame(&self, path: &RepoPath) -> Result<(Diff, Blame)> {
+        let mut cmd = self.git(&["blame", "--porcelain"]);
+        if !self.root.join(path.to_os()).is_file() {
+            cmd.arg("HEAD");
+        }
+        cmd.arg("--").arg(path.to_os());
+        let out = match output(cmd, None)? {
+            out if !out.status.success() => return Err(failure(&out)),
+            out if out.stdout.len() as u64 > MAX_DIFF_BYTES => {
+                return Ok((Diff::message("Fichier trop gros pour être affiché."), Blame::default()));
+            }
+            out => out.stdout,
+        };
+        let (text, blame) = parse_blame(&out);
+        Ok((Diff::from_file(&text), blame))
+    }
+
+    /// Message d'un commit et ce qu'il change dans un seul fichier, qui s'appelle
+    /// alors `path`.
+    pub fn show_file(&self, id: &str, path: &RepoPath) -> Result<(String, Diff)> {
+        let mut cmd = self.git(&["-c", "core.quotepath=off", "log", "-1", "-p", "-m", "--first-parent", "--follow"]);
+        cmd.args(["--no-color", "--no-ext-diff", "--format=%B%x00", id, "--"]).arg(path.to_os());
+        self.read_commit(cmd)
     }
 
     /// Message et diff d'un commit (par rapport à son premier parent).
@@ -989,6 +1047,10 @@ impl Repo {
             id,
             "--",
         ]);
+        self.read_commit(cmd)
+    }
+
+    fn read_commit(&self, cmd: Command) -> Result<(String, Diff)> {
         let Some(out) = read_limited(cmd)? else {
             return Ok((String::new(), Diff::message("Commit trop gros pour être affiché.")));
         };
@@ -1529,6 +1591,39 @@ fn nul_list<'a>(paths: impl Iterator<Item = &'a RepoPath>) -> Vec<u8> {
         out.push(0);
     }
     out
+}
+
+/// Analyse `git blame --porcelain` : le texte du fichier et l'origine de chaque ligne.
+fn parse_blame(out: &[u8]) -> (Vec<u8>, Blame) {
+    let (mut text, mut blame) = (Vec::new(), Blame::default());
+    let mut known: HashMap<String, usize> = HashMap::new();
+    let mut current = 0;
+    for line in out.split_inclusive(|&b| b == b'\n') {
+        if let Some(content) = line.strip_prefix(b"\t") {
+            text.extend_from_slice(content);
+            blame.lines.push(current);
+            continue;
+        }
+        let line = String::from_utf8_lossy(line);
+        let line = line.trim_end_matches('\n');
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        if key.len() >= 40 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            current = *known.entry(key.to_owned()).or_insert_with(|| {
+                let id = if key.bytes().all(|b| b == b'0') { String::new() } else { key.to_owned() };
+                blame.commits.push(BlameCommit { id, ..Default::default() });
+                blame.commits.len() - 1
+            });
+            continue;
+        }
+        let commit = &mut blame.commits[current];
+        match key {
+            "author" => commit.author = value.to_owned(),
+            "author-time" => commit.time = value.parse().unwrap_or(0),
+            "summary" => commit.summary = value.to_owned(),
+            _ => {}
+        }
+    }
+    (text, blame)
 }
 
 /// « WIP on main: 1a2b3c4 sujet » ou « On main: message ».

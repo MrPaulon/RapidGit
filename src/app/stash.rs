@@ -90,7 +90,7 @@ impl RapidGit {
                 }
             });
         });
-        self.shown_diff(ui);
+        self.shown_diff(ui, actions);
     }
 }
 

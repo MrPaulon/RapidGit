@@ -7,15 +7,18 @@ use eframe::egui::{
 };
 
 use super::theme::{Palette, semibold};
-use super::widgets::{Check, Look, low_button, paint_check, split_path, uneven_rows};
+use super::widgets::{Check, Look, dots_menu, low_button, one_line, paint_check, relative_time, split_path, uneven_rows};
 use crate::conflict::Side;
 use crate::diff::{Diff, Kind, Line};
+use crate::git::Blame;
 
 const LINE: f32 = 21.0;
 const HUNK: f32 = 28.0;
 const FILE: f32 = 40.0;
 const FILE_GAP: f32 = 16.0;
 const SELECT: f32 = 28.0;
+/// Marge du blame : auteur et date.
+const BLAME: f32 = 230.0;
 
 /// Haut de chaque ligne : les débuts de bloc et de fichier sont plus hauts.
 fn row_tops(diff: &Diff) -> impl Fn(usize) -> f32 {
@@ -47,6 +50,9 @@ pub struct DiffOptions<'a> {
     /// Texte recherché, déjà en minuscules ASCII.
     pub search: &'a str,
     pub current_match: Option<usize>,
+    pub blame: Option<&'a Blame>,
+    /// Un menu sur chaque en-tête de fichier.
+    pub file_menu: bool,
 }
 
 pub enum DiffClick {
@@ -54,6 +60,10 @@ pub enum DiffClick {
     Hunk(usize),
     /// Conflit à régler, par son rang dans le fichier.
     Resolve(usize, Side),
+    /// Commit d'une ligne, par son rang dans le blame.
+    Commit(usize),
+    /// Historique du fichier dont l'en-tête est à cette ligne.
+    FileHistory { line: usize, blame: bool },
 }
 
 /// Positions de `needle` (minuscules ASCII) dans `hay`, sans tenir compte de la casse ASCII.
@@ -156,9 +166,13 @@ pub fn show_diff(ui: &mut Ui, diff: &Diff, opts: &DiffOptions, p: &Palette) -> O
     let font = TextStyle::Monospace.resolve(ui.style());
     let char_width = ui.painter().layout_no_wrap("0".repeat(50), font.clone(), p.text).size().x / 50.0;
     let digits = diff.lines.iter().rev().take(200).map(|l| l.old.max(l.new)).max().unwrap_or(0).max(999).ilog10() as f32 + 1.0;
-    let select_w = if opts.excluded.is_some() { SELECT } else { 6.0 };
+    let select_w = match opts.blame {
+        Some(_) => BLAME,
+        None if opts.excluded.is_some() => SELECT,
+        None => 6.0,
+    };
     let number_width = digits * char_width + 14.0;
-    let gutter = select_w + number_width * 2.0;
+    let gutter = select_w + number_width * if opts.blame.is_some() { 1.0 } else { 2.0 };
     let text_x = gutter + 22.0;
     let content_width = text_x + (diff.widest as f32 + 4.0) * char_width;
     let mut clicked = None;
@@ -238,6 +252,20 @@ pub fn show_diff(ui: &mut Ui, diff: &Diff, opts: &DiffOptions, p: &Palette) -> O
                     x = ui.painter().text(at, Align2::LEFT_CENTER, format!("{sign}{n}"), font.clone(), color).right() + 10.0;
                 }
             }
+            if opts.file_menu {
+                let zone = Rect::from_x_y_ranges(clip.right() - 44.0..=clip.right() - 10.0, rect.y_range());
+                let builder = egui::UiBuilder::new().id_salt(("fichier", idx)).max_rect(zone);
+                ui.scope_builder(builder.layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                    dots_menu(ui, "Actions sur le fichier", |ui| {
+                        for (blame, label) in [(false, "Historique du fichier"), (true, "Qui a écrit chaque ligne (blame)")] {
+                            if ui.button(label).clicked() {
+                                clicked = Some(DiffClick::FileHistory { line: idx, blame });
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            }
             return;
         }
         if line.kind == Kind::Conflict {
@@ -257,6 +285,40 @@ pub fn show_diff(ui: &mut Ui, diff: &Diff, opts: &DiffOptions, p: &Palette) -> O
                 }
             });
             return;
+        }
+        if let Some(blame) = opts.blame
+            && let Some(&n) = blame.lines.get(idx)
+        {
+            let commit = &blame.commits[n];
+            let starts = idx == 0 || blame.lines[idx - 1] != n;
+            let zone = Rect::from_x_y_ranges(clip.left()..=clip.left() + BLAME - 8.0, rect.y_range());
+            let hit = ui.interact(zone, ui.scope_id().with(("blame", idx)), Sense::click());
+            if hit.hovered() && !commit.id.is_empty() {
+                ui.painter().rect_filled(zone, 0.0, p.hover);
+            }
+            if starts {
+                ui.painter().hline(clip.x_range(), rect.top(), Stroke::new(1.0, p.line));
+            }
+            // Repris en haut de l'écran quand son début a défilé.
+            if starts || rect.top() < clip.top() {
+                let small = FontId::proportional(12.5);
+                let (author, time) = if commit.id.is_empty() {
+                    ("Pas encore committé", String::new())
+                } else {
+                    (commit.author.as_str(), relative_time(commit.time))
+                };
+                let time = one_line(ui, &time, small.clone(), p.dim, BLAME);
+                let author = one_line(ui, author, small, p.text, BLAME - time.size().x - 40.0);
+                let at = |x: f32, h: f32| pos2(x, y - h / 2.0);
+                ui.painter().galley(at(zone.right() - 8.0 - time.size().x, time.size().y), time, p.dim);
+                ui.painter().galley(at(zone.left() + 14.0, author.size().y), author, p.text);
+            }
+            if !commit.id.is_empty() {
+                let short = &commit.id[..7];
+                if hit.on_hover_text(format!("{}\n{short} par {}", commit.summary, commit.author)).clicked() {
+                    clicked = Some(DiffClick::Commit(n));
+                }
+            }
         }
         // La marge des numéros reste en place pendant le défilement horizontal.
         for (n, right) in [(line.old, select_w + number_width), (line.new, gutter)] {

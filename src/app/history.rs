@@ -2,14 +2,14 @@
 
 use eframe::egui::{
     Align, Button, FontId, Frame, Label, Layout, Margin, Panel, Rect, RichText, Role, ScrollArea, Sense, Shape, Stroke, Ui,
-    WidgetInfo, pos2,
+    WidgetInfo, pos2, vec2,
 };
 
 use super::dialogs::Dialog;
 use super::icons::Icon;
 use super::theme::{medium, palette, semibold};
 use super::widgets::{
-    Look, centered_message, count, dots_menu, icon_button, line_counts, long_date, low_button, one_line, relative_time, uneven_rows,
+    Look, centered_message, count, dots_menu, icon_button, line_counts, long_date, low_button, one_line, path_job, relative_time, split_path, uneven_rows,
 };
 use super::{Action, RapidGit};
 use crate::git::{Commit, Operation, Scope};
@@ -27,6 +27,8 @@ const UNDO_HINT: &str = "Les fichiers restent tels quels et le message redevient
 struct Allowed {
     undo: bool,
     replay: bool,
+    /// On ne voit qu'un fichier : défaire le commit entier surprendrait.
+    one_file: bool,
     /// Branche actuelle, si le commit vient d'une autre.
     pick_into: Option<String>,
 }
@@ -74,11 +76,12 @@ impl Groups {
 
 impl RapidGit {
     fn allowed(&self, id: &str) -> Allowed {
-        let Some(open) = &self.open else { return Allowed { undo: false, replay: false, pick_into: None } };
+        let Some(open) = &self.open else { return Allowed { undo: false, replay: false, one_file: false, pick_into: None } };
         let here = || open.status.branch.clone().unwrap_or_else(|| "HEAD".to_owned());
         Allowed {
             undo: self.undoable() == Some(id),
             replay: self.running.is_none() && open.status.operation == Operation::None,
+            one_file: matches!(open.scope, Scope::File(_)),
             pick_into: matches!(open.scope, Scope::Branch { .. }).then(here),
         }
     }
@@ -90,21 +93,34 @@ impl RapidGit {
         let can_undo = allowed.undo;
         let Some(open) = &mut self.open else { return };
         let here = open.status.branch.as_deref().unwrap_or("HEAD");
-        let other = match &open.scope {
-            Scope::Head => None,
-            Scope::Branch { name, .. } => Some(name.clone()),
+        let (title, other) = match &open.scope {
+            Scope::Head => (None, None),
+            Scope::Branch { name, .. } => (Some(format!("Commits de {name}")), Some(name.clone())),
+            Scope::File(path) => (Some(split_path(&path.display()).1.to_owned()), None),
         };
-        if let Some(name) = &other {
+        if let Some(title) = &title {
             Panel::top("portee").exact_size(40.0).frame(Frame::new().inner_margin(Margin::symmetric(14, 0))).show(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon_button(ui, Icon::Close, true, &format!("Revenir à l'historique de {here}")).clicked() {
                         actions.push(Action::History(Scope::Head));
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(Label::new(RichText::new(format!("Commits de {name}")).font(semibold(14.0))).truncate());
+                        ui.add(Label::new(RichText::new(title).font(semibold(14.0))).truncate());
                     });
                 });
             });
+        }
+        if let Scope::File(path) = &open.scope {
+            ui.add_space(4.0);
+            let size = vec2(ui.available_width(), 32.0);
+            let selection = &mut ui.visuals_mut().selection;
+            selection.bg_fill = p.select;
+            selection.stroke.color = p.text;
+            let row = Button::selectable(open.blame, "   Qui a écrit chaque ligne").min_size(size).corner_radius(0.0);
+            if ui.add(row).clicked() {
+                actions.push(Action::FileHistory { path: path.clone(), blame: true });
+            }
+            ui.add_space(4.0);
         }
         if open.history.is_empty() {
             let text = match &other {
@@ -118,7 +134,7 @@ impl RapidGit {
             return;
         }
         let groups = Groups::new(&open.history);
-        let selected = open.history.iter().position(|c| Some(&c.id) == open.commit_selected.as_ref());
+        let selected = open.history.iter().position(|c| !open.blame && Some(&c.id) == open.commit_selected.as_ref());
         let mut area = ScrollArea::vertical().id_salt("historique").auto_shrink(false);
         if std::mem::take(&mut open.scroll_commit_to_selected)
             && let Some(i) = selected
@@ -155,12 +171,12 @@ impl RapidGit {
     pub(super) fn commit_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = palette(ui);
         let id = match self.open.as_ref().and_then(|o| o.shown.as_ref()) {
-            Some((Target::Commit(id), _)) => Some(id.clone()),
+            Some((Target::Commit { id, .. }, _)) => Some(id.clone()),
             _ => None,
         };
         let allowed = self.allowed(id.as_deref().unwrap_or_default());
         let Some(open) = &mut self.open else { return };
-        let (Some(id), Some((_, Shown { message, diff }))) = (&id, &open.shown) else {
+        let (Some(id), Some((_, Shown { message, diff, .. }))) = (&id, &open.shown) else {
             if open.commit_selected.is_some() {
                 centered_message(ui, "Lecture du commit…", "");
             } else {
@@ -190,6 +206,9 @@ impl RapidGit {
                         .clicked()
                 {
                     actions.push(Action::CherryPick(id.clone()));
+                }
+                if allowed.one_file && low_button(ui, Look::Plain, "Voir le commit entier").clicked() {
+                    actions.push(Action::WholeCommit(id.clone()));
                 }
                 if allowed.undo
                     && low_button(ui, Look::Plain, "Annuler ce commit").on_hover_text(UNDO_HINT).clicked()
@@ -224,7 +243,28 @@ impl RapidGit {
                 }
             });
         });
-        self.shown_diff(ui);
+        self.shown_diff(ui, actions);
+    }
+}
+
+impl RapidGit {
+    pub(super) fn blame_view(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let p = palette(ui);
+        let Some(open) = &self.open else { return };
+        let Scope::File(path) = &open.scope else { return };
+        Panel::top("entete-blame").exact_size(48.0).frame(Frame::new().inner_margin(Margin::symmetric(16, 0))).show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                ui.add(Label::new(path_job(&path.display(), p)).truncate());
+                let hint = "Clique sur un auteur pour voir ce que son commit a changé.";
+                ui.add(Label::new(RichText::new(hint).size(13.0).color(p.dim)).truncate());
+            });
+        });
+        if !matches!(&open.shown, Some((Target::Blame(_), _))) {
+            centered_message(ui, "Lecture du fichier…", "");
+            return;
+        }
+        self.shown_diff(ui, actions);
     }
 }
 
@@ -281,7 +321,12 @@ fn commit_menu(ui: &mut Ui, c: &Commit, allowed: &Allowed, actions: &mut Vec<Act
         Some(branch) => (format!("Cherry-pick dans {branch}"), PICK_HINT),
         None => ("Défaire par un nouveau commit (revert)".to_owned(), REVERT_HINT),
     };
-    if ui.add_enabled(allowed.replay, Button::new(label)).on_hover_text(hint).clicked() {
+    if allowed.one_file {
+        if ui.button("Voir le commit entier").clicked() {
+            actions.push(Action::WholeCommit(c.id.clone()));
+            ui.close();
+        }
+    } else if ui.add_enabled(allowed.replay, Button::new(label)).on_hover_text(hint).clicked() {
         let id = c.id.clone();
         actions.push(if allowed.pick_into.is_some() { Action::CherryPick(id) } else { Action::Revert(id) });
         ui.close();

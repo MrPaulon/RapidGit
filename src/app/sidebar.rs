@@ -336,6 +336,15 @@ pub(super) fn file_menu(ui: &mut Ui, open: &Open, entry: &Entry, idle: bool, act
         ui.ctx().copy_text(entry.name.clone());
         ui.close();
     }
+    // Un fichier nouveau n'a pas de passé ; un renommé a celui de son ancien nom.
+    let known = !open.status.unborn && entry.change != Change::Added;
+    for (blame, label) in [(false, "Historique du fichier"), (true, "Qui a écrit chaque ligne (blame)")] {
+        if ui.add_enabled(known, Button::new(label)).clicked() {
+            let path = entry.orig.as_ref().unwrap_or(&entry.path).clone();
+            actions.push(Action::FileHistory { path, blame });
+            ui.close();
+        }
+    }
     if entry.untracked {
         ui.separator();
         let choices = [
