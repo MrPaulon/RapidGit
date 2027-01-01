@@ -8,7 +8,7 @@ use eframe::egui::{
 use super::dialogs::{Choice, Dialog, choices};
 use super::icons::{Icon, icon};
 use super::theme::{Palette, medium, palette, semibold};
-use super::widgets::{Look, centered_message, count, header_button, icon_button, line_counts, menu_row, one_line, picker};
+use super::widgets::{Look, centered_message, count, dots_menu, header_button, icon_button, line_counts, menu_row, one_line, picker};
 use super::{Action, Open, RapidGit};
 use crate::forge::{Checks, LIMIT, NewPr, Pr, PrDetails, Site};
 use crate::git::Operation;
@@ -148,6 +148,7 @@ impl RapidGit {
             ui.spacing_mut().item_spacing.y = 8.0;
             let pr = shown.and_then(|s| s.pr.as_deref());
             let blocked = pr.and_then(|pr| pr.blocked());
+            let narrow = ui.available_width() < 620.0;
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 if icon_button(ui, Icon::Close, true, "Fermer la PR").clicked() {
                     actions.push(Action::ClosePr);
@@ -156,10 +157,13 @@ impl RapidGit {
                     if header_button(ui, Look::Primary, idle && blocked.is_none(), "Fusionner…").clicked() {
                         actions.extend(ask_merge(pr));
                     }
-                    if !current && header_button(ui, Look::Plain, calm, "Passer sur sa branche").clicked() {
+                    if narrow {
+                        dots_menu(ui, "Autres actions sur la PR", |ui| pr_items(ui, number, &pr.url, calm && !current, actions));
+                    }
+                    if !narrow && !current && header_button(ui, Look::Plain, calm, "Passer sur sa branche").clicked() {
                         actions.push(Action::CheckoutPr(number));
                     }
-                    if header_button(ui, Look::Plain, true, "GitHub").on_hover_text("Ouvrir la PR dans le navigateur").clicked() {
+                    if !narrow && header_button(ui, Look::Plain, true, "GitHub").on_hover_text("Ouvrir la PR dans le navigateur").clicked() {
                         crate::system::open_url(&pr.url);
                     }
                 }
@@ -211,6 +215,17 @@ fn ask_merge(pr: &PrDetails) -> Option<Action> {
     }))
 }
 
+fn pr_items(ui: &mut Ui, number: u32, url: &str, can_switch: bool, actions: &mut Vec<Action>) {
+    if ui.add_enabled(can_switch, Button::new("Passer sur sa branche")).clicked() {
+        actions.push(Action::CheckoutPr(number));
+        ui.close();
+    }
+    if ui.button("Ouvrir sur GitHub").clicked() {
+        crate::system::open_url(url);
+        ui.close();
+    }
+}
+
 fn pr_row(ui: &mut Ui, pr: &Pr, idle: bool, actions: &mut Vec<Action>) {
     let p = palette(ui);
     let state = checks_text(pr.checks, p);
@@ -221,14 +236,7 @@ fn pr_row(ui: &mut Ui, pr: &Pr, idle: bool, actions: &mut Vec<Action>) {
     let title = one_line(ui, &pr.title, FontId::proportional(14.0), p.text, MENU - 144.0);
     let row = Button::selectable(false, (mark, RichText::new(format!("#{}", pr.number)).color(p.dim), title));
     let r = menu_row(ui, true, row, &format!("Actions sur la PR #{}", pr.number), |ui| {
-        if ui.add_enabled(idle, Button::new("Passer sur sa branche")).clicked() {
-            actions.push(Action::CheckoutPr(pr.number));
-            ui.close();
-        }
-        if ui.button("Ouvrir sur GitHub").clicked() {
-            crate::system::open_url(&pr.url);
-            ui.close();
-        }
+        pr_items(ui, pr.number, &pr.url, idle, actions);
     });
     let draft = if pr.draft { ", brouillon" } else { "" };
     let state = state.map_or(String::new(), |(text, _)| format!("\n{text}"));
