@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::containers::menu::MenuButton;
+use eframe::egui::containers::menu::{MenuButton, SubMenuButton};
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
     self, Align, Atom, Button, Color32, FontId, Galley, IntoAtoms, Layout, Margin, Painter, Pos2, Rect, Response, RichText,
@@ -229,6 +229,23 @@ pub fn dots_menu(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
     let (response, _) = MenuButton::from_button(button).ui(ui, content);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
     response.on_hover_text(label);
+}
+
+/// Une ligne de menu et ses autres actions, derrière « … ». Un menu contextuel
+/// ne convient pas ici : egui n'ouvre qu'un menu à la fois, il fermerait celui-ci.
+pub fn menu_row<'a>(ui: &mut Ui, enabled: bool, row: Button<'a>, label: &str, more: impl FnOnce(&mut Ui)) -> Response {
+    let dim = palette(ui).dim;
+    let height = ui.spacing().interact_size.y.max(30.0);
+    let layout = Layout::right_to_left(Align::Center);
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), height), layout, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let dots = Button::new(icon(Icon::Dots, 16.0, Some(dim))).frame_when_inactive(false).min_size(vec2(32.0, height));
+        let (response, _) = SubMenuButton::from_button(dots).ui(ui, more);
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+        let row = row.min_size(vec2(ui.available_width(), height));
+        ui.with_layout(Layout::top_down(Align::Min), |ui| ui.add_enabled(enabled, row)).inner
+    })
+    .inner
 }
 
 pub fn centered_message(ui: &mut Ui, title: &str, detail: &str) {

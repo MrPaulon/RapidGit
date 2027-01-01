@@ -8,7 +8,7 @@ use eframe::egui::{
 use super::dialogs::{Choice, Dialog, choices};
 use super::icons::{Icon, icon};
 use super::theme::{Palette, medium, palette, semibold};
-use super::widgets::{Look, centered_message, count, header_button, icon_button, line_counts, one_line, picker};
+use super::widgets::{Look, centered_message, count, header_button, icon_button, line_counts, menu_row, one_line, picker};
 use super::{Action, Open, RapidGit};
 use crate::forge::{Checks, LIMIT, NewPr, Pr, PrDetails, Site};
 use crate::git::Operation;
@@ -218,18 +218,9 @@ fn pr_row(ui: &mut Ui, pr: &Pr, idle: bool, actions: &mut Vec<Action>) {
     let mark = Atom::paint(vec2(8.0, 8.0), move |ui, args| {
         ui.painter().circle_filled(args.rect.center(), 4.0, dot);
     });
-    let title = one_line(ui, &pr.title, FontId::proportional(14.0), p.text, MENU - 110.0);
-    let row = Button::selectable(false, (mark, RichText::new(format!("#{}", pr.number)).color(p.dim), title))
-        .min_size(vec2(ui.available_width(), 0.0));
-    let r = ui.add(row);
-    let draft = if pr.draft { ", brouillon" } else { "" };
-    let state = state.map_or(String::new(), |(text, _)| format!("\n{text}"));
-    let r = r.on_hover_text(format!("{}\n{} par {}{draft}{state}\nClic : la lire", pr.title, pr.branch, pr.author));
-    if r.clicked() {
-        actions.push(Action::ShowPr(pr.number));
-        ui.close();
-    }
-    r.context_menu(|ui| {
+    let title = one_line(ui, &pr.title, FontId::proportional(14.0), p.text, MENU - 144.0);
+    let row = Button::selectable(false, (mark, RichText::new(format!("#{}", pr.number)).color(p.dim), title));
+    let r = menu_row(ui, true, row, &format!("Actions sur la PR #{}", pr.number), |ui| {
         if ui.add_enabled(idle, Button::new("Passer sur sa branche")).clicked() {
             actions.push(Action::CheckoutPr(pr.number));
             ui.close();
@@ -239,6 +230,13 @@ fn pr_row(ui: &mut Ui, pr: &Pr, idle: bool, actions: &mut Vec<Action>) {
             ui.close();
         }
     });
+    let draft = if pr.draft { ", brouillon" } else { "" };
+    let state = state.map_or(String::new(), |(text, _)| format!("\n{text}"));
+    let r = r.on_hover_text(format!("{}\n{} par {}{draft}{state}\nClic : la lire", pr.title, pr.branch, pr.author));
+    if r.clicked() {
+        actions.push(Action::ShowPr(pr.number));
+        ui.close();
+    }
 }
 
 /// Contenu de la fenêtre de création. `true` quand elle doit se fermer.

@@ -7,7 +7,7 @@ use eframe::egui::{
 use super::dialogs::Dialog;
 use super::icons::{Icon, icon, logo, paint_icon};
 use super::theme::{medium, palette, semibold};
-use super::widgets::{Look, button, dots_menu, picker, relative_time, repo_name, search_field};
+use super::widgets::{Look, button, dots_menu, menu_row, picker, relative_time, repo_name, search_field};
 use super::{Action, RapidGit, op_name};
 use crate::git::{Branch, ErrorKind, Operation, Scope};
 use crate::worker::{JobKind, Pick};
@@ -199,20 +199,21 @@ impl RapidGit {
                         Some(u) => format!("{}   → {u}", b.name),
                         None => b.name.clone(),
                     };
-                    let r = ui.add_enabled(idle, Button::selectable(b.current, text).min_size(vec2(ui.available_width(), 0.0)));
-                    if r.clicked() && !b.current {
+                    let row = Button::selectable(b.current, text);
+                    if b.current {
+                        ui.add_enabled(idle, row.min_size(vec2(ui.available_width(), 30.0)));
+                        continue;
+                    }
+                    let r = menu_row(ui, idle, row, &format!("Actions sur {}", b.name), |ui| {
+                        other_branch_menu(ui, can_merge, b, actions);
+                        if ui.add_enabled(idle, Button::new("Supprimer…")).clicked() {
+                            actions.push(Action::Dialog(Dialog::DeleteBranch { name: b.name.clone(), force: false }));
+                            ui.close();
+                        }
+                    });
+                    if r.clicked() {
                         actions.push(Action::Switch { name: b.name.clone(), remote: false });
                         ui.close();
-                    }
-                    if !b.current {
-                        let r = r.on_hover_text("Clic droit : voir ses commits, fusionner, supprimer");
-                        r.context_menu(|ui| {
-                            other_branch_menu(ui, can_merge, b, actions);
-                            if ui.button("Supprimer…").clicked() {
-                                actions.push(Action::Dialog(Dialog::DeleteBranch { name: b.name.clone(), force: false }));
-                                ui.close();
-                            }
-                        });
                     }
                 }
                 // Les branches distantes qu'aucune branche locale ne suit encore.
@@ -226,14 +227,14 @@ impl RapidGit {
                     ui.add_space(6.0);
                     ui.label(RichText::new("Branches distantes").small().color(p.dim));
                     for b in remote {
-                        let r = ui
-                            .add_enabled(idle, Button::selectable(false, &b.name).min_size(vec2(ui.available_width(), 0.0)))
-                            .on_hover_text("Crée une branche locale qui la suit. Clic droit : voir ses commits, fusionner");
-                        if r.clicked() {
+                        let row = Button::selectable(false, &b.name);
+                        let r = menu_row(ui, idle, row, &format!("Actions sur {}", b.name), |ui| {
+                            other_branch_menu(ui, can_merge, b, actions);
+                        });
+                        if r.on_hover_text("Crée une branche locale qui la suit").clicked() {
                             actions.push(Action::Switch { name: b.name.clone(), remote: true });
                             ui.close();
                         }
-                        r.context_menu(|ui| other_branch_menu(ui, can_merge, b, actions));
                     }
                 }
                 if open.branches.is_empty() {

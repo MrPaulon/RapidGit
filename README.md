@@ -38,7 +38,7 @@ bureau (X11 ou Wayland, OpenGL, fontconfig, GTK 3).
   défaire un commit (revert), créer une branche ou un tag dessus ;
 - **historique d'un fichier**, renommages compris, et auteur de chaque ligne
   (blame) : depuis le menu du fichier, dans les changements ou dans un commit ;
-- **cherry-pick** : clic droit sur une branche, « Voir ses commits », puis
+- **cherry-pick** : « … » à côté d'une branche, « Voir ses commits », puis
   reprendre celui que tu veux ;
 - mettre de côté les changements (stash), voir le contenu de chaque stash,
   réappliquer ou supprimer celui que tu choisis ;
