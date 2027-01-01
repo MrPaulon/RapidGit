@@ -154,8 +154,8 @@ pub enum Method {
     Rebase,
 }
 
-const DETAILS: &str = "state,isDraft,mergeable,mergeStateStatus,headRefOid,number,url,headRefName,baseRefName,author,statusCheckRollup,title,body";
-const DETAILS_QUERY: &str = r#"[.state, .isDraft, .mergeable, .mergeStateStatus, .headRefOid, .number, .url, .headRefName, .baseRefName, (.author.login // ""), ([.statusCheckRollup[]? | if .state then .state elif .status == "COMPLETED" then .conclusion else "PENDING" end] | join(",")), .title, .body] | map(tostring) | join("\u001f")"#;
+const DETAILS: &str = "state,isDraft,mergeable,mergeStateStatus,headRefOid,baseRefOid,number,url,headRefName,baseRefName,author,statusCheckRollup,title,body";
+const DETAILS_QUERY: &str = r#"[.state, .isDraft, .mergeable, .mergeStateStatus, .headRefOid, .baseRefOid, .number, .url, .headRefName, .baseRefName, (.author.login // ""), ([.statusCheckRollup[]? | if .state then .state elif .status == "COMPLETED" then .conclusion else "PENDING" end] | join(",")), .title, .body] | map(tostring) | join("\u001f")"#;
 const METHODS: &str = "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed";
 const METHODS_QUERY: &str = "[.mergeCommitAllowed, .squashMergeAllowed, .rebaseMergeAllowed] | map(tostring) | join(\",\")";
 
@@ -172,6 +172,7 @@ pub struct PrDetails {
     pub body: String,
     /// Dernier commit lu : c'est lui, et rien de plus récent, que l'on fusionne.
     pub head: String,
+    base_head: String,
     /// Méthodes que le dépôt autorise.
     pub methods: Vec<Method>,
     state: String,
@@ -198,8 +199,8 @@ impl PrDetails {
 }
 
 fn parse_details(out: &str, methods: &str) -> Option<PrDetails> {
-    let f: Vec<&str> = out.splitn(13, '\u{1f}').collect();
-    let [state, draft, mergeable, merge_state, head, number, url, branch, base, author, checks, title, body] = f[..] else {
+    let f: Vec<&str> = out.splitn(14, '\u{1f}').collect();
+    let [state, draft, mergeable, merge_state, head, base_head, number, url, branch, base, author, checks, title, body] = f[..] else {
         return None;
     };
     Some(PrDetails {
@@ -212,6 +213,7 @@ fn parse_details(out: &str, methods: &str) -> Option<PrDetails> {
         title: title.to_owned(),
         body: body.replace("\r\n", "\n").trim().to_owned(),
         head: head.to_owned(),
+        base_head: base_head.to_owned(),
         methods: [Method::Merge, Method::Squash, Method::Rebase]
             .into_iter()
             .zip(methods.trim().split(','))
@@ -328,8 +330,17 @@ impl Gh {
         let lost = || GitError::from("La lecture de la PR a échoué.");
         let (details, methods) = (details.map_err(|_| lost())??, methods.map_err(|_| lost())??);
         let details = parse_details(&details, &methods).ok_or_else(lost)?;
-        // GitHub ne fournit pas les diffs démesurés : la PR reste lisible sans.
-        let diff = diff.map_or_else(|e| Diff::message(e.message), |d| Diff::parse_multi(d.as_bytes()));
+        let diff = match diff {
+            Ok(diff) => Ok(Diff::parse_multi(diff.as_bytes())),
+            // Au-delà de 300 fichiers ou 20 000 lignes, GitHub refuse : git le calcule ici.
+            Err(e) if e.message.contains("HTTP 406") => {
+                let source = details.url.split("/pull/").next().unwrap_or_default();
+                repo.fetched_diff(source, &details.base_head, &details.head, &Canceller::default())
+            }
+            Err(e) => Err(e),
+        };
+        // Sans diff, la PR reste lisible.
+        let diff = diff.unwrap_or_else(|e| Diff::message(format!("Le diff de la PR n'a pas pu être lu. {}", e.message)));
         Ok((details, diff))
     }
 
@@ -422,7 +433,7 @@ mod tests {
     #[test]
     fn ce_qui_bloque_une_fusion() {
         let read = |state: &str, draft: &str, mergeable: &str, merge_state: &str, methods: &str| {
-            let rest = "abc\u{1f}7\u{1f}url\u{1f}b\u{1f}main\u{1f}moi\u{1f}\u{1f}T\u{1f}un\u{1f}deux";
+            let rest = "abc\u{1f}def\u{1f}7\u{1f}url\u{1f}b\u{1f}main\u{1f}moi\u{1f}\u{1f}T\u{1f}un\u{1f}deux";
             parse_details(&[state, draft, mergeable, merge_state, rest].join("\u{1f}"), methods).unwrap()
         };
         let pr = read("OPEN", "false", "MERGEABLE", "CLEAN", "true,false,true\n");

@@ -1337,6 +1337,36 @@ impl Repo {
         self.network(&["fetch"], cancel)
     }
 
+    /// Ce que `head` change depuis qu'il a quitté `base`, deux commits du dépôt
+    /// distant à l'adresse `source`. Aucune branche n'est créée ni déplacée.
+    pub fn fetched_diff(&self, source: &str, base: &str, head: &str, cancel: &Canceller) -> Result<Diff> {
+        let remote = self.remote_for(source)?.unwrap_or_else(|| source.to_owned());
+        self.network(&["fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", &remote, base, head], cancel)?;
+        let range = format!("{base}...{head}");
+        let cmd = self.git(&["-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", "-M", &range, "--"]);
+        Ok(match read_limited(cmd)? {
+            Some(out) => Diff::parse_multi(&out),
+            None => Diff::message("PR trop grosse pour être affichée."),
+        })
+    }
+
+    /// Le dépôt distant configuré pour `source`, avec ses identifiants (SSH…).
+    /// Seul « compte/projet » compte : l'hôte peut être un alias SSH.
+    fn remote_for(&self, source: &str) -> Result<Option<String>> {
+        let slug = |url: &str| {
+            let url = url.trim_end_matches('/').to_lowercase();
+            let mut parts = url.strip_suffix(".git").unwrap_or(&url).rsplit(['/', ':']).map(str::to_owned);
+            Some((parts.next()?, parts.next()?))
+        };
+        let out = output(self.git(&["config", "--get-regexp", r"^remote\..*\.url$"]), None)?;
+        let wanted = slug(source);
+        Ok(String::from_utf8_lossy(&out.stdout).lines().find_map(|line| {
+            let (key, url) = line.split_once(' ')?;
+            let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
+            (wanted.is_some() && slug(url) == wanted).then(|| name.to_owned())
+        }))
+    }
+
     pub fn pull(&self, cancel: &Canceller, status: &Status) -> Result<()> {
         // Sans réglage, git refuse de choisir entre fusion et rebase quand les
         // branches divergent : on fusionne, comme GitHub Desktop.

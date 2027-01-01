@@ -1003,9 +1003,9 @@ fn lire_et_fusionner_une_pr() {
 cd "$(dirname "$0")" && echo "$*" >> gh.log
 case "$1 $2 $5" in
 "pr view state") cat etat ;;
-"pr view "*) printf 'OPEN\037false\037MERGEABLE\037CLEAN\037abc123\0377\037https://github.com/a/b/pull/7\037idee\037main\037moi\037SUCCESS\037Une idée\037Ligne 1\nLigne 2\n' ;;
+"pr view "*) printf 'OPEN\037false\037MERGEABLE\037CLEAN\037abc123\037def456\0377\037https://github.com/a/b/pull/7\037idee\037main\037moi\037SUCCESS\037Une idée\037Ligne 1\nLigne 2\n' ;;
 "repo view "*) echo true,true,false ;;
-"pr diff "*) [ -f gros ] && { echo "diff exceeded the maximum" >&2; exit 1; }
+"pr diff "*) [ -f gros ] && { echo "could not find pull request diff: HTTP 406: Sorry, the diff exceeded the maximum number of files (300)." >&2; exit 1; }
   printf 'diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-1\n+2\n' ;;
 "pr merge "*) [ -f bouge ] && { echo "GraphQL: Head branch was modified. Review and try the merge again." >&2; exit 1; }; exit 0 ;;
 esac
@@ -1021,7 +1021,7 @@ esac
     assert_eq!((diff.files.len(), diff.added, diff.removed), (1, 1, 1));
     fs::write(t.path().join("gros"), "").unwrap();
     let (pr, diff) = gh.read(&repo, 7).unwrap();
-    assert!(diff.message.unwrap().contains("exceeded"));
+    assert!(diff.message.unwrap().starts_with("Le diff de la PR n'a pas pu être lu."));
 
     let log = t.path().join("gh.log");
     fs::remove_file(&log).unwrap();
@@ -1032,4 +1032,34 @@ esac
     assert!(gh.merge(&repo, 7, Method::Merge, &pr.head, &c).unwrap_err().contains("attend encore"));
     fs::write(t.path().join("bouge"), "").unwrap();
     assert!(gh.merge(&repo, 7, Method::Merge, &pr.head, &c).unwrap_err().starts_with("De nouveaux commits"));
+}
+
+#[test]
+fn diff_d_une_pr_sans_github() {
+    let t = tempfile::tempdir().unwrap();
+    let (a, b) = pair(t.path());
+    let other = Repo::open(&b).unwrap();
+    sh(&b, &["switch", "-q", "-c", "idee"]);
+    for n in 0..320 {
+        fs::write(b.join(format!("été{n}.txt")), "1\n").unwrap();
+    }
+    commit_all(&other, "beaucoup de fichiers");
+    let head = sh(&b, &["rev-parse", "HEAD"]);
+    sh(&b, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+    sh(&b, &["switch", "-q", "main"]);
+    fs::write(b.join("f.txt"), "2\n").unwrap();
+    commit_all(&other, "sans rapport");
+    let base = sh(&b, &["rev-parse", "HEAD"]);
+    sh(&b, &["push", "-q", "origin", "main"]);
+
+    let repo = Repo::open(&a).unwrap();
+    fs::rename(t.path().join("distant.git"), t.path().join("Projet.git")).unwrap();
+    sh(&a, &["remote", "set-url", "origin", "../Projet.git"]);
+    sh(&a, &["remote", "add", "fork", "../absent/autre.git"]);
+    let refs = sh(&a, &["for-each-ref"]);
+    let diff = repo.fetched_diff("https://github.com/../projet", &base, &head, &Canceller::default()).unwrap();
+    assert_eq!((diff.files.len(), diff.added, diff.removed), (320, 320, 0));
+    assert_eq!(sh(&a, &["for-each-ref"]), refs);
+    assert!(!a.join(".git/FETCH_HEAD").exists());
+    assert_eq!(sh(&a, &["status", "--porcelain"]), "");
 }
