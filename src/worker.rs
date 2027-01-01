@@ -43,6 +43,7 @@ pub enum Job {
     StashPop,
     AbortMerge,
     UndoCommit(String),
+    Merge(String),
     Ignore(String),
 }
 
@@ -62,6 +63,7 @@ pub enum JobKind {
     StashPop,
     AbortMerge,
     UndoCommit,
+    Merge,
     Ignore,
 }
 
@@ -86,6 +88,7 @@ impl JobKind {
             JobKind::StashPop => "Réapplication",
             JobKind::AbortMerge => "Abandon de la fusion",
             JobKind::UndoCommit => "Annulation du commit",
+            JobKind::Merge => "Fusion",
             JobKind::Ignore => "Ajout au .gitignore",
         }
     }
@@ -106,6 +109,7 @@ impl JobKind {
             JobKind::StashPop => "Changements réappliqués",
             JobKind::AbortMerge => "Fusion abandonnée",
             JobKind::UndoCommit => "Commit annulé, ses changements sont conservés",
+            JobKind::Merge => "Branche fusionnée",
             JobKind::Ignore => "Ajouté au .gitignore",
         })
     }
@@ -128,6 +132,7 @@ impl Job {
             Job::StashPop => JobKind::StashPop,
             Job::AbortMerge => JobKind::AbortMerge,
             Job::UndoCommit(_) => JobKind::UndoCommit,
+            Job::Merge(_) => JobKind::Merge,
             Job::Ignore(_) => JobKind::Ignore,
         }
     }
@@ -354,6 +359,7 @@ impl Worker {
                     Job::UndoCommit(id) => {
                         repo.undo_commit(&id).map(|message| out.send(Event::Undone { session, message }))
                     }
+                    Job::Merge(name) => repo.merge(&name),
                     Job::Ignore(pattern) => repo.ignore(&pattern),
                 },
             };

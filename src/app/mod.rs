@@ -348,6 +348,7 @@ enum Action {
     LoadBranches,
     Stash,
     StashPop,
+    Merge(String),
     AbortMerge,
     UndoCommit(String),
     Ignore(String),
@@ -672,7 +673,7 @@ impl RapidGit {
                     self.drafts_changed = Some(Instant::now());
                 }
                 if let Some(open) = &mut self.open
-                    && matches!(kind, JobKind::Switch | JobKind::Pull)
+                    && matches!(kind, JobKind::Switch | JobKind::Pull | JobKind::Merge)
                 {
                     // Le dernier commit n'est plus celui que l'on modifiait.
                     open.stop_amend(&mut self.drafts);
@@ -694,7 +695,7 @@ impl RapidGit {
             if open.history_loaded && !matches!(kind, JobKind::Ignore | JobKind::Discard | JobKind::Stash) {
                 self.worker.log(self.session, &open.repo);
             }
-            if matches!(kind, JobKind::Switch | JobKind::CreateBranch | JobKind::DeleteBranch | JobKind::Fetch | JobKind::Pull) {
+            if matches!(kind, JobKind::Switch | JobKind::CreateBranch | JobKind::DeleteBranch | JobKind::Fetch | JobKind::Pull | JobKind::Merge) {
                 self.worker.branches(self.session, &open.repo);
             }
         }
@@ -894,6 +895,7 @@ impl RapidGit {
             }
             Action::Stash => self.start(Job::Stash),
             Action::StashPop => self.start(Job::StashPop),
+            Action::Merge(name) => self.start(Job::Merge(name)),
             Action::AbortMerge => self.start(Job::AbortMerge),
             Action::UndoCommit(id) => self.start(Job::UndoCommit(id)),
             Action::Ignore(pattern) => self.start(Job::Ignore(pattern)),

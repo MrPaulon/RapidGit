@@ -170,6 +170,12 @@ impl RapidGit {
                 actions.push(Action::Dialog(Dialog::NewBranch { name: String::new(), focus: true }));
                 ui.close();
             }
+            let can_merge = idle && !open.status.unborn && open.status.operation == Operation::None;
+            let can_merge = can_merge && open.status.branch.is_some();
+            if ui.add_enabled(can_merge, Button::new("Fusionner une branche…")).clicked() {
+                actions.push(Action::Dialog(Dialog::Merge { filter: String::new(), name: None }));
+                ui.close();
+            }
             ui.separator();
             let needle = open.branch_filter.trim().to_lowercase();
             let shown = |name: &str| needle.is_empty() || name.to_lowercase().contains(&needle);
@@ -187,6 +193,7 @@ impl RapidGit {
                     }
                     if !b.current {
                         r.context_menu(|ui| {
+                            merge_item(ui, can_merge, &b.name, actions);
                             if ui.button("Supprimer…").clicked() {
                                 actions.push(Action::Dialog(Dialog::DeleteBranch { name: b.name.clone(), force: false }));
                                 ui.close();
@@ -212,6 +219,7 @@ impl RapidGit {
                             actions.push(Action::Switch { name: b.name.clone(), remote: true });
                             ui.close();
                         }
+                        r.context_menu(|ui| merge_item(ui, can_merge, &b.name, actions));
                     }
                 }
                 if open.branches.is_empty() {
@@ -301,5 +309,12 @@ impl RapidGit {
                 });
             });
         });
+    }
+}
+
+fn merge_item(ui: &mut Ui, enabled: bool, name: &str, actions: &mut Vec<Action>) {
+    if ui.add_enabled(enabled, Button::new("Fusionner dans la branche actuelle…")).clicked() {
+        actions.push(Action::Dialog(Dialog::Merge { filter: String::new(), name: Some(name.to_owned()) }));
+        ui.close();
     }
 }

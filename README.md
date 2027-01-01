@@ -36,7 +36,7 @@ bureau (X11 ou Wayland, OpenGL, fontconfig, GTK 3).
 - mettre de côté et réappliquer les changements (stash) ;
 - fetch, pull, push, publication d'une nouvelle branche, push forcé protégé
   (`--force-with-lease --force-if-includes`), annulation, fetch automatique toutes les 10 minutes ;
-- **fusions** : fichiers à corriger regroupés, commit de fusion une fois les
+- **fusions** : fusionner une branche, fichiers à corriger regroupés, commit de fusion une fois les
   conflits réglés, ou abandon de la fusion ;
 - en cas d'erreur, la suite logique est proposée : pull après un push refusé,
   stash quand des changements bloquent, etc. ;

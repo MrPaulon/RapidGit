@@ -1,17 +1,19 @@
 //! Fenêtres de confirmation : rien de destructeur sans un second clic.
 
-use eframe::egui::{self, Align, Frame, Id, Key, Layout, Margin, Modal, RichText, ScrollArea, TextEdit, Ui, vec2};
+use eframe::egui::{self, Align, Button, Frame, Id, Key, Layout, Margin, Modal, RichText, ScrollArea, TextEdit, Ui, vec2};
 
 use super::theme::palette;
-use super::widgets::{Look, button};
+use super::widgets::{Look, button, search_field};
 use super::{Action, RapidGit};
-use crate::git::{Change, Entry};
+use crate::git::{Branch, Change, Entry};
 
 pub enum Dialog {
     Discard(Vec<Entry>),
     NewBranch { name: String, focus: bool },
     DeleteBranch { name: String, force: bool },
     ForcePush,
+    /// Choix de la branche à fusionner dans l'actuelle.
+    Merge { filter: String, name: Option<String> },
     AbortMerge,
 }
 
@@ -23,6 +25,10 @@ impl RapidGit {
         let conflicts = self.open.as_ref().map_or(0, |o| {
             o.status.entries.iter().filter(|e| e.change == Change::Conflicted).count()
         });
+        let (branches, dirty) = match (&self.open, &*dialog) {
+            (Some(o), Dialog::Merge { .. }) => (&o.branches[..], !o.status.entries.is_empty()),
+            _ => (&[][..], false),
+        };
         let frame = Frame::popup(&ctx.global_style()).inner_margin(24.0).corner_radius(10.0);
         let response = Modal::new(Id::unique("dialogue")).frame(frame).show(ctx, |ui| {
             let p = palette(ui);
@@ -112,6 +118,42 @@ impl RapidGit {
                     match choices(ui, Look::Danger, true, "Forcer le push", "Annuler") {
                         Choice::Confirm => {
                             actions.push(Action::Push { force: true });
+                            close = true;
+                        }
+                        Choice::Cancel => close = true,
+                        Choice::Wait => {}
+                    }
+                }
+                Dialog::Merge { filter, name } => {
+                    ui.heading(format!("Fusionner dans {branch}"));
+                    ui.label(RichText::new(format!("Les commits de la branche choisie arrivent dans {branch}. Elle-même ne change pas.")).color(p.dim));
+                    ui.add_space(6.0);
+                    ui.add(search_field(filter, "Filtrer les branches", p));
+                    let needle = filter.trim().to_lowercase();
+                    ScrollArea::vertical().max_height(220.0).min_scrolled_height(220.0).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.spacing_mut().button_padding = vec2(10.0, 6.0);
+                        let shown = |b: &&Branch| !b.current && b.name.to_lowercase().contains(&needle);
+                        for b in branches.iter().filter(shown) {
+                            let chosen = name.as_ref() == Some(&b.name);
+                            let row = Button::selectable(chosen, &b.name).min_size(vec2(ui.available_width(), 0.0));
+                            if ui.add(row).clicked() {
+                                *name = Some(b.name.clone());
+                            }
+                        }
+                        if branches.is_empty() {
+                            ui.spinner();
+                        } else if !branches.iter().any(|b| shown(&b)) {
+                            ui.label(RichText::new("Aucune autre branche ne correspond.").color(p.dim));
+                        }
+                    });
+                    if dirty {
+                        ui.label(RichText::new("Tes changements non committés restent en place. Si la fusion touche les mêmes fichiers, git la refuse sans rien changer.").small().color(p.dim));
+                    }
+                    let label = name.as_ref().map_or("Fusionner".to_owned(), |n| format!("Fusionner {n}"));
+                    match choices(ui, Look::Primary, name.is_some(), &label, "Annuler") {
+                        Choice::Confirm => {
+                            actions.extend(name.take().map(Action::Merge));
                             close = true;
                         }
                         Choice::Cancel => close = true,

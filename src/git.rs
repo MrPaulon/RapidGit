@@ -875,6 +875,24 @@ impl Repo {
         Ok((message, diff))
     }
 
+    /// Fusionne la branche `name` (locale ou distante) dans la branche actuelle.
+    pub fn merge(&self, name: &str) -> Result<()> {
+        if output(self.git(&["merge-base", "--is-ancestor", name, "HEAD"]), None)?.status.success() {
+            return Err(format!("Rien à fusionner : la branche actuelle contient déjà tous les commits de {name}.").into());
+        }
+        let out = output(self.git(&["merge", "--no-edit", name]), None)?;
+        if out.status.success() {
+            return Ok(());
+        }
+        if String::from_utf8_lossy(&out.stdout).contains("CONFLICT") {
+            return Err(GitError::new(
+                ErrorKind::Conflict,
+                format!("La fusion de {name} a créé des conflits. Corrige les fichiers marqués « ! », puis committe la fusion."),
+            ));
+        }
+        Err(explain_local_error(failure(&out)))
+    }
+
     /// Revient à l'état d'avant la fusion. Les changements qui n'en font pas
     /// partie restent en place.
     pub fn abort_merge(&self) -> Result<()> {

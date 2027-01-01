@@ -585,3 +585,34 @@ fn annuler_le_dernier_commit() {
     assert!(repo.status(false).unwrap().unborn);
     assert_eq!(fs::read_to_string(a.join("f.txt")).unwrap(), "2\n");
 }
+
+#[test]
+fn fusionner_une_branche() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(t.path());
+    let write = |name: &str, text: &str| fs::write(t.path().join(name), text).unwrap();
+    write("f.txt", "0\n");
+    commit_all(&repo, "départ");
+    repo.create_branch("autre").unwrap();
+    write("g.txt", "1\n");
+    commit_all(&repo, "autre");
+    repo.switch("main", false).unwrap();
+
+    write("g.txt", "à moi\n");
+    assert_eq!(repo.merge("autre").unwrap_err().kind, ErrorKind::WouldOverwrite);
+    assert_eq!(fs::read_to_string(t.path().join("g.txt")).unwrap(), "à moi\n");
+    fs::remove_file(t.path().join("g.txt")).unwrap();
+    repo.merge("autre").unwrap();
+    assert!(t.path().join("g.txt").exists());
+    assert!(repo.merge("autre").unwrap_err().contains("Rien à fusionner"));
+
+    write("f.txt", "ici\n");
+    commit_all(&repo, "ici");
+    repo.switch("autre", false).unwrap();
+    write("f.txt", "là\n");
+    commit_all(&repo, "là");
+    repo.switch("main", false).unwrap();
+    assert_eq!(repo.merge("autre").unwrap_err().kind, ErrorKind::Conflict);
+    let st = repo.status(false).unwrap();
+    assert_eq!((st.operation, st.merge_source(), st.unresolved()), (Operation::Merge, Some("autre"), 1));
+}
