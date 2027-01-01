@@ -41,6 +41,9 @@ jobs:
             https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
           chmod 755 "$dir/AppRun-x86_64"
       - run: cargo packager --release --formats ${{ matrix.formats }}
+      - name: Signature de l'app (macOS)
+        if: runner.os == 'macOS'
+        run: codesign --verify --deep --strict --verbose=2 dist/RapidGit.app
       - uses: softprops/action-gh-release@v2
         with:
           files: |

@@ -51,3 +51,8 @@ category = "DeveloperTool"
 icons = ["assets/icon.png"]
 out-dir = "dist"
 before-packaging-command = "cargo build --release"
+
+# Signature « ad hoc », sans compte Apple : sans elle, macOS dit que l'app
+# téléchargée est endommagée.
+[package.metadata.packager.macos]
+signing-identity = "-"

@@ -126,6 +126,10 @@ cargo packager --release           # .app/.dmg, installateur Windows, .deb/AppIm
 Pousser un tag `v…` lance `.github/workflows/release.yml`, qui construit les
 paquets des trois systèmes et les publie dans une release GitHub.
 
+Sous macOS, l'app est signée sans compte Apple Developer : au premier lancement,
+il faut l'autoriser dans Réglages Système > Confidentialité et sécurité >
+« Ouvrir quand même ».
+
 ## Tests
 
 `cargo test` crée de vrais dépôts temporaires. GitHub Actions compile, passe
