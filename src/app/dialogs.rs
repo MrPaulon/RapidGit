@@ -2,6 +2,7 @@
 
 use eframe::egui::{self, Align, Button, Frame, Id, Key, Layout, Margin, Modal, RichText, ScrollArea, TextEdit, Ui, vec2};
 
+use super::clone::clone_dialog;
 use super::pulls::new_pr;
 use super::theme::palette;
 use super::widgets::{Look, button, search_field};
@@ -17,6 +18,8 @@ pub enum Dialog {
     Merge { filter: String, name: Option<String> },
     Take { entry: Entry, take: Take },
     AbortMerge,
+    /// Son contenu est dans `RapidGit::clone`.
+    Clone,
     /// Son contenu est dans `Open::pr_form`.
     NewPr,
 }
@@ -166,6 +169,7 @@ impl RapidGit {
                         Choice::Wait => {}
                     }
                 }
+                Dialog::Clone => close = clone_dialog(ui, &mut self.clone, self.running.is_none(), actions),
                 Dialog::NewPr => match &mut form {
                     Some(form) => close = new_pr(ui, &branch, form, actions),
                     None => close = true,

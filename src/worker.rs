@@ -10,8 +10,8 @@ use eframe::egui;
 
 use crate::conflict::Side;
 use crate::diff::Diff;
-use crate::forge::{Gh, Host, NewPr, Prs, Site};
-use crate::git::{Branch, Canceller, Commit, Entry, Fingerprint, GitError, Operation, Partial, Repo, RepoPath, Result, Status, Take};
+use crate::forge::{Gh, Host, NewPr, Prs, RemoteRepo, Site};
+use crate::git::{self, Branch, Canceller, Commit, Entry, Fingerprint, GitError, Operation, Partial, Repo, RepoPath, Result, Status, Take};
 use crate::highlight;
 
 /// Nombre de commits lus pour l'historique.
@@ -34,6 +34,7 @@ pub enum Job {
     /// Fetch discret, sans message en cas d'échec.
     AutoFetch,
     FetchAll(Vec<PathBuf>),
+    Clone { url: String, dest: PathBuf },
     Pull(Status),
     Push { status: Status, force: bool },
     Commit(CommitRequest),
@@ -58,6 +59,7 @@ pub enum JobKind {
     Fetch,
     AutoFetch,
     FetchAll,
+    Clone,
     Pull,
     Push,
     Commit,
@@ -85,6 +87,7 @@ impl JobKind {
             JobKind::Fetch
                 | JobKind::AutoFetch
                 | JobKind::FetchAll
+                | JobKind::Clone
                 | JobKind::Pull
                 | JobKind::Push
                 | JobKind::CreatePr
@@ -96,6 +99,7 @@ impl JobKind {
         match self {
             JobKind::Fetch | JobKind::AutoFetch => "Fetch",
             JobKind::FetchAll => "Fetch de tous les dépôts",
+            JobKind::Clone => "Clonage",
             JobKind::Pull => "Pull",
             JobKind::Push => "Push",
             JobKind::Commit => "Commit",
@@ -121,6 +125,7 @@ impl JobKind {
             JobKind::Fetch => "Fetch terminé",
             JobKind::AutoFetch => return None,
             JobKind::FetchAll => "Tous les dépôts sont à jour",
+            JobKind::Clone => "Dépôt cloné",
             JobKind::Pull => "Pull terminé",
             JobKind::Push => "Push terminé",
             JobKind::Commit => "Commit créé",
@@ -148,6 +153,7 @@ impl Job {
             Job::Fetch => JobKind::Fetch,
             Job::AutoFetch => JobKind::AutoFetch,
             Job::FetchAll(_) => JobKind::FetchAll,
+            Job::Clone { .. } => JobKind::Clone,
             Job::Pull(_) => JobKind::Pull,
             Job::Push { .. } => JobKind::Push,
             Job::Commit(_) => JobKind::Commit,
@@ -169,6 +175,13 @@ impl Job {
     }
 }
 
+/// Pourquoi on choisit un dossier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Open,
+    CloneInto,
+}
+
 /// `session` change à chaque ouverture de dépôt : une réponse tardive
 /// concernant l'ancien dépôt est ainsi reconnue et jetée.
 pub enum Event {
@@ -176,7 +189,9 @@ pub enum Event {
     Status { session: u64, result: Result<Status>, took: Duration },
     Diff { session: u64, entry: Entry, result: Result<Diff>, took: Duration },
     JobDone { session: u64, kind: JobKind, result: Result<()> },
-    FolderPicked(Option<PathBuf>),
+    FolderPicked(Pick, Option<PathBuf>),
+    /// Dépôts GitHub que l'on peut cloner.
+    RemoteRepos(Result<Vec<RemoteRepo>>),
     Branches { session: u64, result: Result<Vec<Branch>> },
     Log { session: u64, result: Result<Vec<Commit>> },
     Show { session: u64, id: String, result: Result<(String, Diff)> },
@@ -392,10 +407,11 @@ impl Worker {
             let kind = job.kind();
             let result = match (job, repo) {
                 (Job::FetchAll(paths), _) => fetch_all(&paths, &cancel),
+                (Job::Clone { url, dest }, _) => git::clone(&url, &dest, &cancel),
                 (_, None) => Err("Aucun dépôt ouvert.".into()),
                 (job, Some(repo)) => match job {
                     Job::Fetch | Job::AutoFetch => repo.fetch(&cancel),
-                    Job::FetchAll(_) => unreachable!(),
+                    Job::FetchAll(_) | Job::Clone { .. } => unreachable!(),
                     Job::Pull(status) => repo.pull(&cancel, &status),
                     Job::Push { status, force } => repo.push_ext(&cancel, &status, force),
                     Job::Commit(c) => {
@@ -423,12 +439,16 @@ impl Worker {
         });
     }
 
-    pub fn pick_folder(&self) {
+    pub fn remote_repos(&self, dir: PathBuf) {
+        self.query(move || Event::RemoteRepos(Gh::default().repos(&dir, &Canceller::default())));
+    }
+
+    pub fn pick_folder(&self, pick: Pick) {
         // macOS impose d'ouvrir le sélecteur depuis le fil principal.
         #[cfg(target_os = "macos")]
-        self.out.send(Event::FolderPicked(rfd::FileDialog::new().pick_folder()));
+        self.out.send(Event::FolderPicked(pick, rfd::FileDialog::new().pick_folder()));
         #[cfg(not(target_os = "macos"))]
-        self.query(|| Event::FolderPicked(rfd::FileDialog::new().pick_folder()));
+        self.query(move || Event::FolderPicked(pick, rfd::FileDialog::new().pick_folder()));
     }
 }
 

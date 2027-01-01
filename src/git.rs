@@ -410,6 +410,41 @@ fn trimmed(bytes: Vec<u8>) -> String {
 
 const FROM_STDIN: [&str; 2] = ["--pathspec-from-file=-", "--pathspec-file-nul"];
 
+/// Nom de dossier que prendra un clone de `url`.
+pub fn clone_name(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/');
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    let name = url.rsplit(['/', ':', '\\']).next()?;
+    folder_name(name).then(|| name.to_owned())
+}
+
+/// Un seul dossier, sans chemin.
+pub fn folder_name(name: &str) -> bool {
+    !name.trim().is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':'])
+}
+
+/// Clone `url` dans `dest`, qui ne doit pas exister. En cas d'échec ou
+/// d'annulation, il n'en reste rien.
+pub fn clone(url: &str, dest: &Path, cancel: &Canceller) -> Result<()> {
+    let url = url.trim();
+    if url.is_empty() || url.starts_with('-') {
+        return Err("Cette adresse de dépôt n'est pas valide.".into());
+    }
+    std::fs::create_dir(dest).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("{} existe déjà : choisis un autre nom.", dest.display()),
+        _ => format!("Impossible de créer {} : {e}", dest.display()),
+    })?;
+    let mut cmd = command(dest);
+    cmd.args(["clone", "--", url, "."]);
+    let result = run_network(cmd, cancel).and_then(|done| {
+        if done.success { Ok(()) } else { Err(explain_network_error(&done.err)) }
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    result
+}
+
 impl Repo {
     /// Ouvre le dépôt qui contient `path`.
     pub fn open(path: &Path) -> Result<Repo> {
@@ -1115,18 +1150,7 @@ impl Repo {
     }
 
     fn network(&self, args: &[&str], cancel: &Canceller) -> Result<()> {
-        let mut cmd = self.git(args);
-        // Sans terminal, ssh attendrait une réponse indéfiniment. On ne touche
-        // à rien si l'utilisateur a sa propre configuration.
-        let custom_ssh = ["GIT_SSH_COMMAND", "GIT_SSH", "SSH_ASKPASS"].iter().any(|v| std::env::var_os(v).is_some())
-            || self.config("core.sshCommand").is_some();
-        if !custom_ssh {
-            cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
-        }
-        let done = run_command(cmd, cancel).map_err(|e| match e.kind {
-            ErrorKind::Missing => spawn_error(std::io::ErrorKind::NotFound.into()),
-            _ => e,
-        })?;
+        let done = run_network(self.git(args), cancel)?;
         if done.success {
             return Ok(());
         }
@@ -1139,6 +1163,23 @@ impl Repo {
         }
         Err(explain_network_error(if err.is_empty() { out.trim() } else { &err }))
     }
+}
+
+fn run_network(mut cmd: Command, cancel: &Canceller) -> Result<Done> {
+    // Sans terminal, ssh attendrait une réponse indéfiniment. On ne touche
+    // à rien si l'utilisateur a sa propre configuration.
+    let configured = || {
+        let mut config = command(cmd.get_current_dir().unwrap_or(Path::new(".")));
+        config.args(["config", "--get", "core.sshCommand"]);
+        run(config, None).is_ok()
+    };
+    if !["GIT_SSH_COMMAND", "GIT_SSH", "SSH_ASKPASS"].iter().any(|v| std::env::var_os(v).is_some()) && !configured() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    run_command(cmd, cancel).map_err(|e| match e.kind {
+        ErrorKind::Missing => spawn_error(std::io::ErrorKind::NotFound.into()),
+        _ => e,
+    })
 }
 
 pub(crate) struct Done {
@@ -1215,6 +1256,8 @@ fn explain_network_error(err: &str) -> GitError {
         hinted(ErrorKind::Rejected, "Le dépôt distant contient des commits que tu n'as pas. Fais un pull d'abord.", err)
     } else if has(&["Could not resolve host", "Couldn't connect", "Failed to connect", "Could not resolve hostname"]) {
         hinted(ErrorKind::Offline, "Serveur injoignable. Vérifie ta connexion.", err)
+    } else if has(&["Repository not found", "does not appear to be a git repository", "does not exist"]) {
+        hinted(ErrorKind::Other, "Dépôt distant introuvable. Vérifie son adresse et que tu y as accès.", err)
     } else if has(&["would be overwritten by merge"]) {
         hinted(
             ErrorKind::WouldOverwrite,

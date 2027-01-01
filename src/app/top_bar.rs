@@ -10,7 +10,7 @@ use super::theme::{medium, palette, semibold};
 use super::widgets::{Look, button, dots_menu, picker, relative_time, repo_name, search_field};
 use super::{Action, RapidGit};
 use crate::git::{ErrorKind, Operation};
-use crate::worker::JobKind;
+use crate::worker::{JobKind, Pick};
 
 impl RapidGit {
     pub(super) fn top_bar(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -34,7 +34,10 @@ impl RapidGit {
             picker(ui, logo(26.0), label, (&value, p.text), max_width, |ui| {
                 ui.set_min_width(340.0);
                 if ui.button("Ouvrir un dossier…").clicked() {
-                    actions.push(Action::Pick);
+                    actions.push(Action::Pick(Pick::Open));
+                }
+                if ui.button("Cloner un dépôt…").clicked() {
+                    actions.push(Action::AskClone);
                 }
                 if ui.button("Tous les dépôts").on_hover_text("État de chaque dépôt récent").clicked() {
                     actions.push(Action::ShowRepos(true));

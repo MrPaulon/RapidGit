@@ -753,3 +753,57 @@ fn regler_les_conflits() {
     assert_eq!(files_in_head(t.path()).trim(), "");
     assert!(!sh(t.path(), &["ls-files"]).contains("supprime"));
 }
+
+#[test]
+fn cloner_un_depot() {
+    for (url, name) in [
+        ("https://github.com/moi/projet.git", Some("projet")),
+        (" git@github.com:projet.git ", Some("projet")),
+        ("https://exemple.org/moi/projet/", Some("projet")),
+        ("https://", None),
+        ("..", None),
+        ("", None),
+    ] {
+        assert_eq!(clone_name(url).as_deref(), name, "{url}");
+    }
+
+    let t = tempfile::tempdir().unwrap();
+    let c = Canceller::default();
+    pair(t.path());
+    let source = t.path().join("distant.git").display().to_string();
+    let dest = t.path().join("copie");
+    clone(&source, &dest, &c).unwrap();
+    assert_eq!(fs::read_to_string(dest.join("f.txt")).unwrap(), "1\n");
+    assert_eq!(Repo::open(&dest).unwrap().status(false).unwrap().ahead_behind, Some((0, 0)));
+
+    assert!(clone(&source, &dest, &c).unwrap_err().contains("existe déjà"));
+    assert!(dest.join("f.txt").exists());
+
+    let failed = t.path().join("rate");
+    let absent = t.path().join("absent.git").display().to_string();
+    assert!(clone(&absent, &failed, &c).unwrap_err().starts_with("Dépôt distant introuvable"));
+    assert!(!failed.exists());
+    assert!(clone("--upload-pack=x", &failed, &c).is_err());
+    assert!(!failed.exists());
+
+    c.cancel();
+    assert_eq!(clone(&source, &failed, &c).unwrap_err().kind, ErrorKind::Cancelled);
+    assert!(!failed.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn depots_github_a_cloner() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let program = t.path().join("gh");
+    let script = "#!/bin/sh\ncase \"$1\" in\nrepo) printf 'moi/a\\037https://github.com/moi/a\\037git@github.com:moi/a.git\\037true\\n' ;;\nconfig) cat protocole ;;\nesac\n";
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let gh = Gh(program.into());
+    for (protocol, url) in [("https\n", "https://github.com/moi/a.git"), ("ssh\n", "git@github.com:moi/a.git")] {
+        fs::write(t.path().join("protocole"), protocol).unwrap();
+        let repos = gh.repos(t.path(), &Canceller::default()).unwrap();
+        assert_eq!((repos[0].name.as_str(), repos[0].url.as_str(), repos[0].private), ("moi/a", url, true));
+    }
+}

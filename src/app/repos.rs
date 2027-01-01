@@ -11,6 +11,7 @@ use super::theme::{medium, palette, semibold};
 use super::widgets::{Look, button, count, low_button, one_line, repo_name, search_field, short_path};
 use super::{Action, RapidGit};
 use crate::git::{ErrorKind, GitError, Operation, Status};
+use crate::worker::Pick;
 
 const HEADER: f32 = 38.0;
 const ROW: f32 = 60.0;
@@ -36,7 +37,10 @@ impl RapidGit {
                 if self.opening {
                     ui.spinner();
                 } else if button(ui, Look::Primary, !self.picking, "Ouvrir un dossier…").clicked() {
-                    actions.push(Action::Pick);
+                    actions.push(Action::Pick(Pick::Open));
+                }
+                if !self.opening && button(ui, Look::Plain, true, "Cloner…").clicked() {
+                    actions.push(Action::AskClone);
                 }
                 if !empty {
                     let idle = self.running.is_none();
@@ -54,7 +58,7 @@ impl RapidGit {
                     let title = if empty { "Ouvre un dépôt Git" } else { "Tes dépôts" };
                     ui.label(RichText::new(title).font(semibold(24.0)));
                     let detail = if empty {
-                        "Choisis un dossier, ou glisse-le dans la fenêtre.".to_owned()
+                        "Choisis un dossier, glisse-le dans la fenêtre ou clone un dépôt.".to_owned()
                     } else {
                         summary(self.recents.iter().filter_map(|path| self.overview.get(path)?.as_ref().ok()))
                     };

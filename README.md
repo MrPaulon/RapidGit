@@ -20,6 +20,8 @@ bureau (X11 ou Wayland, OpenGL, fontconfig, GTK 3).
 - **Tous les dépôts** : l'état de chaque dépôt récent (branche, commits à
   pousser ou à tirer, fichiers modifiés, stash) dans un tableau filtrable, et un
   fetch de tous d'un clic ;
+- **cloner un dépôt** : adresse HTTPS ou SSH, ou choix parmi tes dépôts GitHub si
+  GitHub CLI est connecté ; un clone annulé ne laisse rien derrière lui ;
 - fichiers modifiés, filtre, diff de chaque fichier, avec coloration
   syntaxique, mots changés mis en avant et recherche (Ctrl/⌘ + F) ;
 - commit de tous les fichiers, d'une sélection, ou **de certaines lignes
@@ -79,7 +81,7 @@ terminal (pinentry-mac sous macOS, ou un agent déjà déverrouillé).
 | `src/config.rs` | Dépôts récents, brouillons, réglages |
 | `src/system.rs` | Ouvrir un fichier, l'afficher dans le gestionnaire de fichiers |
 | `src/icon.rs` | Icône dessinée par le code |
-| `src/app/` | Interface : `mod.rs` (état et actions), `top_bar.rs`, `sidebar.rs`, `main_view.rs`, `history.rs`, `repos.rs`, `diff_view.rs`, `dialogs.rs`, `pulls.rs`, `widgets.rs`, `icons.rs`, `theme.rs` |
+| `src/app/` | Interface : `mod.rs` (état et actions), `top_bar.rs`, `sidebar.rs`, `main_view.rs`, `history.rs`, `repos.rs`, `diff_view.rs`, `dialogs.rs`, `clone.rs`, `pulls.rs`, `widgets.rs`, `icons.rs`, `theme.rs` |
 | `assets/fonts/` | IBM Plex Sans et Mono, intégrées à l'exécutable (licence OFL) |
 
 Choix faits pour la vitesse :

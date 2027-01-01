@@ -1,5 +1,6 @@
 //! Interface. Règle : rien ici ne bloque, tout passe par `Worker`.
 
+mod clone;
 mod dialogs;
 mod diff_view;
 mod history;
@@ -27,7 +28,8 @@ use crate::git::{
     missing_from_merge,
 };
 use crate::watch::Watcher;
-use crate::worker::{CommitRequest, Event, Job, JobKind, Worker};
+use crate::worker::{CommitRequest, Event, Job, JobKind, Pick, Worker};
+use clone::CloneForm;
 use dialogs::Dialog;
 use theme::{apply_theme, palette};
 use widgets::repo_name;
@@ -344,7 +346,9 @@ struct Running {
 /// Ce que l'utilisateur a demandé pendant le dessin, appliqué ensuite.
 enum Action {
     Open(PathBuf),
-    Pick,
+    Pick(Pick),
+    AskClone,
+    Clone,
     Forget(PathBuf),
     Fetch,
     FetchAll,
@@ -410,6 +414,7 @@ pub struct RapidGit {
     overview: HashMap<PathBuf, Result<Status, GitError>>,
     repos_filter: String,
     dialog: Option<Dialog>,
+    clone: CloneForm,
     /// Branche dont la suppression a échoué faute de fusion.
     pending_delete: Option<String>,
     search: Search,
@@ -443,6 +448,7 @@ impl RapidGit {
             overview: HashMap::new(),
             repos_filter: String::new(),
             dialog: None,
+            clone: CloneForm::default(),
             pending_delete: None,
             search: Search::default(),
         };
@@ -523,7 +529,7 @@ impl RapidGit {
         }
         let kind = job.kind();
         let repo = self.open.as_ref().map(|o| &o.repo);
-        if repo.is_none() && kind != JobKind::FetchAll {
+        if repo.is_none() && !matches!(kind, JobKind::FetchAll | JobKind::Clone) {
             return;
         }
         let cancel = Canceller::default();
@@ -541,12 +547,15 @@ impl RapidGit {
     fn handle_events(&mut self) {
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
-                Event::FolderPicked(path) => {
+                Event::FolderPicked(pick, path) => {
                     self.picking = false;
-                    if let Some(path) = path {
-                        self.open_repo(path);
+                    match (pick, path) {
+                        (_, None) => {}
+                        (Pick::Open, Some(path)) => self.open_repo(path),
+                        (Pick::CloneInto, Some(path)) => self.clone.parent = path,
                     }
                 }
+                Event::RemoteRepos(repos) => self.clone.repos = Some(repos),
                 Event::Opened { session, result } if session == self.session => {
                     self.opening = false;
                     match result {
@@ -711,6 +720,13 @@ impl RapidGit {
     fn job_done(&mut self, kind: JobKind, result: Result<(), GitError>) {
         self.running = None;
         match result {
+            Ok(()) if kind == JobKind::Clone => {
+                let dest = self.clone.dest();
+                self.clone = CloneForm::default();
+                self.open_repo(dest);
+                self.notice = kind.done().map(str::to_owned);
+                return;
+            }
             Ok(()) => {
                 self.notice = kind.done().map(str::to_owned);
                 if kind == JobKind::DeleteBranch {
@@ -785,7 +801,8 @@ impl RapidGit {
         if open.watcher.as_ref().is_some_and(Watcher::take) {
             open.fs_changed = true;
         }
-        if !focused || self.status_pending || self.running.is_some() || self.opening {
+        let busy = self.running.as_ref().is_some_and(|r| r.kind != JobKind::Clone);
+        if !focused || self.status_pending || busy || self.opening {
             return;
         }
         let since = open.prs_asked.elapsed();
@@ -893,11 +910,25 @@ impl RapidGit {
     fn apply(&mut self, action: Action) {
         match action {
             Action::Open(path) => self.open_repo(path),
-            Action::Pick if !self.picking => {
+            Action::Pick(pick) if !self.picking => {
                 self.picking = true;
-                self.worker.pick_folder();
+                self.worker.pick_folder(pick);
             }
-            Action::Pick => {}
+            Action::Pick(_) => {}
+            Action::AskClone => {
+                if self.clone.parent.as_os_str().is_empty() {
+                    self.clone.parent = clone::default_parent(&self.recents);
+                }
+                if !matches!(self.clone.repos, Some(Ok(_))) {
+                    self.clone.repos = None;
+                    self.worker.remote_repos(self.clone.parent.clone());
+                }
+                self.dialog = Some(Dialog::Clone);
+            }
+            Action::Clone => {
+                let (url, dest) = (self.clone.url.trim().to_owned(), self.clone.dest());
+                self.start(Job::Clone { url, dest });
+            }
             Action::Forget(path) => {
                 self.recents.retain(|p| *p != path);
                 self.overview.remove(&path);
@@ -1228,6 +1259,7 @@ mod tests {
             overview: HashMap::new(),
             repos_filter: String::new(),
             dialog: None,
+            clone: CloneForm::default(),
             pending_delete: None,
             search: Search::default(),
         }

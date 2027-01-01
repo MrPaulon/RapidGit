@@ -2,6 +2,7 @@
 //! identifiants. Ailleurs que sur GitHub, on ouvre la page du site.
 
 use std::ffi::{OsStr, OsString};
+use std::path::Path;
 
 use crate::git::{Canceller, ErrorKind, GitError, Repo, Result, explain_local_error, hinted, run_command, tool};
 
@@ -10,6 +11,19 @@ pub const LIMIT: usize = 50;
 /// Un champ par information, séparés par U+001F ; une PR par ligne.
 const FIELDS: &str = "number,url,headRefName,headRepositoryOwner,author,isDraft,statusCheckRollup,title";
 const QUERY: &str = r#".[] | [.number, .url, .headRefName, (.headRepositoryOwner.login // ""), (.author.login // ""), .isDraft, ([.statusCheckRollup[]? | if .state then .state elif .status == "COMPLETED" then .conclusion else "PENDING" end] | join(",")), .title] | map(tostring) | join("\u001f")"#;
+
+/// Nombre de dépôts GitHub proposés au clonage, au plus.
+pub const REPO_LIMIT: usize = 200;
+const REPO_QUERY: &str = r#".[] | [.nameWithOwner, .url, .sshUrl, .isPrivate] | map(tostring) | join("\u001f")"#;
+
+/// Un dépôt GitHub que l'on peut cloner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteRepo {
+    /// `compte/projet`.
+    pub name: String,
+    pub url: String,
+    pub private: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Site {
@@ -170,8 +184,8 @@ impl Default for Gh {
 }
 
 impl Gh {
-    fn run<S: AsRef<OsStr>>(&self, repo: &Repo, args: &[S], cancel: &Canceller) -> Result<String> {
-        let mut cmd = tool(&self.0, &repo.root);
+    fn run<S: AsRef<OsStr>>(&self, dir: &Path, args: &[S], cancel: &Canceller) -> Result<String> {
+        let mut cmd = tool(&self.0, dir);
         cmd.args(args).env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1").env("NO_COLOR", "1");
         let done = run_command(cmd, cancel).map_err(|e| match e.kind {
             ErrorKind::Missing => GitError::new(
@@ -183,14 +197,30 @@ impl Gh {
         if done.success { Ok(done.out) } else { Err(explain(&done.err)) }
     }
 
+    /// Les dépôts du compte connecté, avec l'adresse du protocole qu'il préfère.
+    pub fn repos(&self, dir: &Path, cancel: &Canceller) -> Result<Vec<RemoteRepo>> {
+        let limit = REPO_LIMIT.to_string();
+        let fields = "nameWithOwner,url,sshUrl,isPrivate";
+        let out = self.run(dir, &["repo", "list", "--limit", &limit, "--json", fields, "--jq", REPO_QUERY], cancel)?;
+        let ssh = self.run(dir, &["config", "get", "git_protocol"], cancel).is_ok_and(|p| p.trim() == "ssh");
+        Ok(out
+            .lines()
+            .filter_map(|line| {
+                let [name, https, by_ssh, private] = line.split('\u{1f}').collect::<Vec<_>>()[..] else { return None };
+                let url = if ssh { by_ssh.to_owned() } else { format!("{https}.git") };
+                Some(RemoteRepo { name: name.to_owned(), url, private: private == "true" })
+            })
+            .collect())
+    }
+
     pub fn list(&self, repo: &Repo, cancel: &Canceller) -> Result<Prs> {
         let limit = LIMIT.to_string();
-        let open = parse_list(&self.run(repo, &["pr", "list", "--limit", &limit, "--json", FIELDS, "--jq", QUERY], cancel)?);
+        let open = parse_list(&self.run(&repo.root, &["pr", "list", "--limit", &limit, "--json", FIELDS, "--jq", QUERY], cancel)?);
         let base = match repo.default_branch() {
             Some(base) => base,
             None => {
                 let query = ["repo", "view", "--json", "defaultBranchRef", "--jq", ".defaultBranchRef.name"];
-                self.run(repo, &query, cancel)?.trim().to_owned()
+                self.run(&repo.root, &query, cancel)?.trim().to_owned()
             }
         };
         let current = repo.tracked().and_then(|(remote, merge)| {
@@ -207,7 +237,7 @@ impl Gh {
 
     /// Passe sur la branche de la PR, en la récupérant au besoin.
     pub fn checkout(&self, repo: &Repo, number: u32, cancel: &Canceller) -> Result<()> {
-        self.run(repo, &["pr", "checkout", &number.to_string()], cancel).map(drop).map_err(explain_local_error)
+        self.run(&repo.root, &["pr", "checkout", &number.to_string()], cancel).map(drop).map_err(explain_local_error)
     }
 
     pub fn create(&self, repo: &Repo, pr: &NewPr, cancel: &Canceller) -> Result<()> {
@@ -219,7 +249,7 @@ impl Gh {
         if pr.draft {
             args.push("--draft".to_owned());
         }
-        self.run(repo, &args, cancel).map(drop)
+        self.run(&repo.root, &args, cancel).map(drop)
     }
 }
 
