@@ -151,8 +151,27 @@ pub enum Operation {
     #[default]
     None,
     Merge,
-    /// Rebase, cherry-pick ou revert : à terminer dans le terminal.
+    CherryPick,
+    Revert,
+    /// Rebase ou série de commits : à terminer dans le terminal.
     Other,
+}
+
+impl Operation {
+    /// Se termine par un commit de l'index entier, une fois les conflits réglés.
+    pub fn finishable(self) -> bool {
+        matches!(self, Operation::Merge | Operation::CherryPick | Operation::Revert)
+    }
+}
+
+/// Les commits que montre l'historique.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Scope {
+    /// Ceux de la branche actuelle.
+    #[default]
+    Head,
+    /// Ceux d'une autre branche, sans équivalent dans l'actuelle.
+    Branch { name: String, remote: bool },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -170,7 +189,7 @@ pub struct Status {
     pub untracked: usize,
     /// Dernier fetch réussi, en secondes depuis 1970.
     pub fetched: Option<i64>,
-    /// Pendant une fusion, le résumé que git a préparé.
+    /// Pendant une fusion, un cherry-pick ou un revert, le résumé que git a préparé.
     pub merge_summary: Option<String>,
 }
 
@@ -181,7 +200,7 @@ impl Status {
 
     /// Ce que l'on fusionne, d'après « Merge branch 'x' of … ».
     pub fn merge_source(&self) -> Option<&str> {
-        let summary = self.merge_summary.as_deref()?;
+        let summary = self.merge_summary.as_deref().filter(|_| self.operation == Operation::Merge)?;
         let (_, rest) = summary.split_once('\'')?;
         let (name, rest) = rest.split_once('\'')?;
         // Un pull nomme la branche sans son dépôt distant.
@@ -220,6 +239,7 @@ pub struct Commit {
     pub summary: String,
     /// Absent de toutes les branches distantes.
     pub local_only: bool,
+    pub tags: Vec<String>,
 }
 
 /// Un fichier à committer en partie : son diff complet et les lignes gardées.
@@ -492,27 +512,42 @@ impl Repo {
             cmd.env("GIT_OPTIONAL_LOCKS", "0");
         }
         let mut status = parse_status(&run(cmd, None)?);
-        let has = |name: &str| self.git_dir.join(name).exists();
-        status.operation = if has("MERGE_HEAD") {
-            Operation::Merge
-        } else if ["rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD"].iter().any(|n| has(n)) {
-            Operation::Other
-        } else {
-            Operation::None
-        };
+        status.operation = self.operation();
         // Une ligne par stash dans son journal : pas besoin de lancer git.
         status.stashes = std::fs::read(self.git_dir.join("logs/refs/stash"))
             .map(|b| b.split(|&c| c == b'\n').filter(|l| !l.is_empty()).count())
             .unwrap_or(0);
         status.fetched = self.last_fetch();
-        if status.operation == Operation::Merge {
-            let message = std::fs::read(self.git_dir.join("MERGE_MSG")).unwrap_or_default();
-            status.merge_summary = String::from_utf8_lossy(&message).lines().next().map(str::to_owned);
+        if status.operation.finishable() {
+            status.merge_summary = self.prepared_message().lines().next().map(str::to_owned);
         }
         for entry in status.entries.iter_mut().filter(|e| e.change == Change::Conflicted) {
             entry.unresolved = self.has_conflict_markers(entry);
         }
         Ok(status)
+    }
+
+    fn operation(&self) -> Operation {
+        let has = |name: &str| self.git_dir.join(name).exists();
+        if has("MERGE_HEAD") {
+            Operation::Merge
+        } else if ["rebase-merge", "rebase-apply", "sequencer"].iter().any(|n| has(n)) {
+            Operation::Other
+        } else if has("CHERRY_PICK_HEAD") {
+            Operation::CherryPick
+        } else if has("REVERT_HEAD") {
+            Operation::Revert
+        } else {
+            Operation::None
+        }
+    }
+
+    /// Message préparé par git, sans la liste des conflits qu'il y ajoute en commentaire.
+    fn prepared_message(&self) -> String {
+        let message = std::fs::read(self.git_dir.join("MERGE_MSG")).unwrap_or_default();
+        let message = String::from_utf8_lossy(&message).replace("\r\n", "\n");
+        let end = message.find("\n# Conflicts:\n").unwrap_or(message.len());
+        message[..end].trim().to_owned()
     }
 
     /// Git vide `FETCH_HEAD` au début d'un fetch : vide, le dernier a échoué.
@@ -579,7 +614,8 @@ impl Repo {
     }
 
     /// Crée un commit avec `selected`. `all` indique que la sélection couvre
-    /// tous les changements. Pendant une fusion, c'est l'index entier qui est
+    /// tous les changements. Pendant une fusion, un cherry-pick ou un revert,
+    /// c'est l'index entier qui est
     /// committé : voir [`missing_from_merge`].
     pub fn commit(&self, selected: &[Entry], all: bool, summary: &str, body: &str, op: Operation) -> Result<()> {
         self.commit_ext(selected, &[], all, summary, body, op, false)
@@ -599,13 +635,13 @@ impl Repo {
         amend: bool,
     ) -> Result<()> {
         if op == Operation::Other {
-            return Err("Un rebase ou un cherry-pick est en cours : termine-le dans le terminal.".into());
+            return Err("Un rebase ou une série de commits est en cours : termine-le dans le terminal.".into());
         }
-        if amend && op == Operation::Merge {
-            return Err("Impossible de modifier le dernier commit pendant une fusion.".into());
+        if amend && op.finishable() {
+            return Err("Termine d'abord l'opération en cours pour modifier le dernier commit.".into());
         }
-        if !partial.is_empty() && op == Operation::Merge {
-            return Err("Pendant une fusion, les fichiers se committent en entier.".into());
+        if !partial.is_empty() && op.finishable() {
+            return Err("Pendant cette opération, les fichiers se committent en entier.".into());
         }
         for entry in selected.iter().filter(|e| e.change == Change::Conflicted) {
             if self.has_conflict_markers(entry) {
@@ -617,8 +653,11 @@ impl Repo {
         if amend {
             message.push("--amend".into());
         }
-        if op == Operation::Merge && summary.trim().is_empty() {
-            message.push("--no-edit".into());
+        if op.finishable() && summary.trim().is_empty() {
+            message.push(match self.prepared_message() {
+                prepared if prepared.is_empty() => "--no-edit".into(),
+                prepared => format!("--message={prepared}").into(),
+            });
         } else {
             message.push(format!("--message={}", summary.trim()).into());
             if !body.trim().is_empty() {
@@ -630,7 +669,7 @@ impl Repo {
             return self.commit_with_temp_index(selected, partial, &message).map_err(explain_commit_error);
         }
 
-        if all || op == Operation::Merge {
+        if all || op.finishable() {
             // Les chemins sont nommés un par un : un fichier créé depuis
             // l'affichage ne se glisse pas dans le commit. Ceux déjà retirés
             // de l'index n'ont plus rien à y mettre.
@@ -847,12 +886,26 @@ impl Repo {
         run(self.git(args), None).map(drop).map_err(explain_local_error)
     }
 
-    pub fn create_branch(&self, name: &str) -> Result<()> {
+    /// Crée une branche à partir du commit `at`, ou de l'actuel, et y passe.
+    pub fn create_branch(&self, name: &str, at: Option<&str>) -> Result<()> {
         let name = name.trim();
         if run(self.git(&["check-ref-format", "--branch", name]), None).is_err() {
             return Err(format!("« {name} » n'est pas un nom de branche valide.").into());
         }
-        run(self.git(&["switch", "--quiet", "-c", name]), None).map(drop).map_err(explain_local_error)
+        let mut cmd = self.git(&["switch", "--quiet", "--no-track", "-c", name]);
+        cmd.args(at);
+        run(cmd, None).map(drop).map_err(explain_local_error)
+    }
+
+    pub fn create_tag(&self, name: &str, id: &str) -> Result<()> {
+        let name = name.trim();
+        let full = format!("refs/tags/{name}");
+        if name.starts_with('-') || run(self.git(&["check-ref-format", &full]), None).is_err() {
+            return Err(format!("« {name} » n'est pas un nom de tag valide.").into());
+        }
+        run(self.git(&["tag", "--no-sign", name, id]), None).map(drop).map_err(|e| {
+            if e.contains("already exists") { hinted(ErrorKind::Other, "Un tag de ce nom existe déjà.", &e) } else { e }
+        })
     }
 
     pub fn delete_branch(&self, name: &str, force: bool) -> Result<()> {
@@ -870,20 +923,22 @@ impl Repo {
 
     // ----------------------------------------------------------- historique
 
-    pub fn log(&self, limit: usize) -> Result<Vec<Commit>> {
+    pub fn log(&self, scope: &Scope, limit: usize) -> Result<Vec<Commit>> {
         if !self.has_head() {
             return Ok(Vec::new());
         }
-        let out = run(
-            self.git(&[
-                "log",
-                "-z",
-                &format!("-n{limit}"),
-                "--date=format-local:%Y-%m-%d %H:%M",
-                "--format=%H%x1f%h%x1f%an%x1f%at%x1f%ad%x1f%s",
-            ]),
-            None,
-        )?;
+        let mut cmd = self.git(&[
+            "log",
+            "-z",
+            &format!("-n{limit}"),
+            "--date=format-local:%Y-%m-%d %H:%M",
+            "--format=%H%x1f%h%x1f%an%x1f%at%x1f%ad%x1f%D%x1f%s",
+        ]);
+        if let Scope::Branch { name, remote } = scope {
+            let kind = if *remote { "remotes" } else { "heads" };
+            cmd.args(["--right-only", "--cherry-pick", &format!("HEAD...refs/{kind}/{name}"), "--"]);
+        }
+        let out = run(cmd, None)?;
         // Les commits qu'aucune branche distante ne contient encore.
         let local: HashSet<String> = run(self.git(&["rev-list", "HEAD", "--not", "--remotes"]), None)
             .map(|o| String::from_utf8_lossy(&o).lines().map(str::to_owned).collect())
@@ -893,9 +948,11 @@ impl Repo {
             .split('\0')
             .filter_map(|rec| {
                 let f: Vec<&str> = rec.trim_start_matches('\n').split('\x1f').collect();
-                let [id, short, author, time, date, summary] = f[..] else { return None };
+                let [id, short, author, time, date, refs, summary] = f[..] else { return None };
+                let tag = |r: &str| Some(r.strip_prefix("tag: ")?.trim_start_matches("refs/tags/").to_owned());
                 Some(Commit {
                     local_only: local.contains(id),
+                    tags: refs.split(", ").filter_map(tag).collect(),
                     id: id.to_owned(),
                     short: short.to_owned(),
                     author: author.to_owned(),
@@ -989,10 +1046,65 @@ impl Repo {
         })
     }
 
-    /// Revient à l'état d'avant la fusion. Les changements qui n'en font pas
+    /// Revient à l'état d'avant l'opération. Les changements qui n'en font pas
     /// partie restent en place.
-    pub fn abort_merge(&self) -> Result<()> {
-        run(self.git(&["merge", "--abort"]), None).map(drop)
+    pub fn abort(&self, op: Operation) -> Result<()> {
+        let name = match op {
+            Operation::Merge => "merge",
+            Operation::CherryPick => "cherry-pick",
+            Operation::Revert => "revert",
+            Operation::None | Operation::Other => return Err("Rien à abandonner ici.".into()),
+        };
+        run(self.git(&[name, "--abort"]), None).map(drop)
+    }
+
+    /// Applique les changements du commit `id` à la branche actuelle.
+    pub fn cherry_pick(&self, id: &str) -> Result<()> {
+        self.replay(Operation::CherryPick, id)
+    }
+
+    /// Crée un commit qui défait le commit `id`.
+    pub fn revert(&self, id: &str) -> Result<()> {
+        self.replay(Operation::Revert, id)
+    }
+
+    fn replay(&self, op: Operation, id: &str) -> Result<()> {
+        if self.operation() != Operation::None {
+            return Err("Termine d'abord l'opération en cours.".into());
+        }
+        let (args, name): (&[&str], _) = match op {
+            Operation::CherryPick => (&["cherry-pick"], "cherry-pick"),
+            _ => (&["revert", "--no-edit"], "revert"),
+        };
+        let parents = trimmed(run(self.git(&["rev-list", "--parents", "-n1", id]), None)?);
+        let mut cmd = self.git(args);
+        if parents.split(' ').count() > 2 {
+            // Une fusion se rejoue par rapport à la branche qui l'a reçue.
+            cmd.args(["-m", "1"]);
+        }
+        cmd.arg(id);
+        let out = output(cmd, None)?;
+        if out.status.success() {
+            return Ok(());
+        }
+        if !run(self.git(&["ls-files", "--unmerged"]), None)?.is_empty() {
+            return Err(GitError::new(
+                ErrorKind::Conflict,
+                format!("Le {name} a créé des conflits. Corrige les fichiers marqués « ! », puis termine-le."),
+            ));
+        }
+        let e = failure(&out);
+        if self.operation() == op {
+            self.abort(op)?;
+        }
+        if ["is now empty", "nothing to commit"].iter().any(|n| e.contains(n)) {
+            return Err(match op {
+                Operation::CherryPick => "La branche actuelle contient déjà les changements de ce commit.",
+                _ => "Les changements de ce commit ne sont déjà plus dans la branche actuelle.",
+            }
+            .into());
+        }
+        Err(explain_commit_error(explain_local_error(e)))
     }
 
     // ----------------------------------------------------------- stash

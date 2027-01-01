@@ -24,7 +24,7 @@ use crate::conflict::Side;
 use crate::diff::{Diff, Kind};
 use crate::forge::{Checks, Host, NewPr, Prs};
 use crate::git::{
-    Branch, Canceller, Change, Commit, Entry, ErrorKind, GitError, Operation, Partial, Repo, RepoPath, Status, Take,
+    Branch, Canceller, Change, Commit, Entry, ErrorKind, GitError, Operation, Partial, Repo, RepoPath, Scope, Status, Take,
     missing_from_merge,
 };
 use crate::watch::Watcher;
@@ -74,13 +74,23 @@ impl Group {
         }
     }
 
-    fn title(self) -> &'static str {
+    fn title(self, op: Operation) -> &'static str {
         match self {
             Group::ToFix => "À corriger",
             Group::ToReview => "À vérifier",
-            Group::Merged => "Fusionnés sans conflit",
+            Group::Merged if op == Operation::Merge => "Fusionnés sans conflit",
+            Group::Merged => "Appliqués sans conflit",
             Group::Other => "Autres changements",
         }
+    }
+}
+
+fn op_name(op: Operation) -> &'static str {
+    match op {
+        Operation::Merge => "la fusion",
+        Operation::CherryPick => "le cherry-pick",
+        Operation::Revert => "le revert",
+        Operation::None | Operation::Other => "l'opération",
     }
 }
 
@@ -145,8 +155,11 @@ struct Open {
     tab: Tab,
     branches: Vec<Branch>,
     branch_filter: String,
+    scope: Scope,
     history: Vec<Commit>,
+    /// Demandé au moins une fois, puis lu pour `scope`.
     history_loaded: bool,
+    history_read: bool,
     commit_selected: Option<String>,
     /// Commit affiché : identifiant, message, diff.
     shown: Option<(String, String, Diff)>,
@@ -185,8 +198,10 @@ impl Open {
             tab: Tab::Changes,
             branches: Vec::new(),
             branch_filter: String::new(),
+            scope: Scope::Head,
             history: Vec::new(),
             history_loaded: false,
+            history_read: false,
             commit_selected: None,
             shown: None,
             scroll_commit_to_selected: false,
@@ -211,8 +226,8 @@ impl Open {
             self.status.entries.iter().map(|e| &e.path).zip(self.checked.iter().copied()).collect();
         self.checked =
             status.entries.iter().map(|e| before.get(&e.path).copied().unwrap_or(!e.nested_repo())).collect();
-        if status.operation == Operation::Merge && self.status.operation != Operation::Merge {
-            // Une fusion commence : on ne coche que ce qui en fait partie.
+        if status.operation.finishable() && !self.status.operation.finishable() {
+            // Une fusion ou un cherry-pick commence : on ne coche que ce qui en fait partie.
             let part_of_merge = |e: &Entry| e.staged || e.change == Change::Conflicted;
             self.checked = status.entries.iter().map(part_of_merge).collect();
             self.partial.clear();
@@ -248,7 +263,7 @@ impl Open {
         self.visible = (0..self.status.entries.len())
             .filter(|&i| needle.is_empty() || self.status.entries[i].name.to_lowercase().contains(&needle))
             .collect();
-        let merging = self.status.operation == Operation::Merge;
+        let merging = self.status.operation.finishable();
         self.rows.clear();
         if !merging && self.status.entries.iter().all(|e| e.change != Change::Conflicted) {
             self.rows.extend(self.visible.iter().map(|&i| Row::File(i)));
@@ -363,7 +378,8 @@ enum Action {
     AskDiscard(Vec<Entry>),
     Discard(Vec<Entry>),
     Switch { name: String, remote: bool },
-    CreateBranch(String),
+    CreateBranch { name: String, at: Option<String> },
+    CreateTag { name: String, id: String },
     DeleteBranch { name: String, force: bool },
     LoadBranches,
     Stash,
@@ -372,8 +388,12 @@ enum Action {
     /// Règle un conflit du fichier affiché.
     Resolve { index: usize, side: Side },
     Take { entry: Entry, take: Take },
-    AbortMerge,
+    Abort,
     UndoCommit(String),
+    CherryPick(String),
+    Revert(String),
+    /// Montre l'historique de la branche actuelle ou d'une autre.
+    History(Scope),
     LoadPrs,
     AskPr,
     CreatePr,
@@ -512,7 +532,21 @@ impl RapidGit {
     fn load_history(&mut self) {
         if let Some(open) = &mut self.open {
             open.history_loaded = true;
-            self.worker.log(self.session, &open.repo);
+            self.worker.log(self.session, &open.repo, &open.scope);
+        }
+    }
+
+    fn show_scope(&mut self, scope: Scope) {
+        if let Some(open) = &mut self.open
+            && open.scope != scope
+        {
+            open.scope = scope;
+            open.history.clear();
+            open.history_read = false;
+            open.commit_selected = None;
+            open.shown = None;
+            self.search.stale = true;
+            self.load_history();
         }
     }
 
@@ -641,10 +675,13 @@ impl RapidGit {
                         open.branches = branches;
                     }
                 }
-                Event::Log { session, result } if session == self.session => {
-                    if let Some(open) = &mut self.open {
+                Event::Log { session, scope, result } if session == self.session => {
+                    if let Some(open) = &mut self.open
+                        && open.scope == scope
+                    {
                         match result {
                             Ok(mut log) => {
+                                open.history_read = true;
                                 // Un commit local n'est jamais l'ancêtre d'un commit poussé :
                                 // les regrouper respecte l'ordre de l'historique.
                                 log.sort_by_key(|c| !c.local_only);
@@ -660,7 +697,11 @@ impl RapidGit {
                                     self.request_show();
                                 }
                             }
-                            Err(e) => self.error = Some((e, None)),
+                            Err(e) => {
+                                self.error = Some((e, None));
+                                // La branche montrée n'existe peut-être plus.
+                                self.show_scope(Scope::Head);
+                            }
                         }
                     }
                 }
@@ -746,7 +787,16 @@ impl RapidGit {
                     self.drafts_changed = Some(Instant::now());
                 }
                 if let Some(open) = &mut self.open
-                    && matches!(kind, JobKind::Switch | JobKind::Pull | JobKind::Merge | JobKind::CheckoutPr)
+                    && matches!(
+                        kind,
+                        JobKind::Switch
+                            | JobKind::CreateBranch
+                            | JobKind::Pull
+                            | JobKind::Merge
+                            | JobKind::CheckoutPr
+                            | JobKind::CherryPick
+                            | JobKind::Revert
+                    )
                 {
                     // Le dernier commit n'est plus celui que l'on modifiait.
                     open.stop_amend(&mut self.drafts);
@@ -755,6 +805,9 @@ impl RapidGit {
                     && kind == JobKind::CreatePr
                 {
                     open.pr_form = None;
+                }
+                if matches!(kind, JobKind::Switch | JobKind::CreateBranch | JobKind::CheckoutPr) {
+                    self.show_scope(Scope::Head);
                 }
                 if kind == JobKind::FetchAll {
                     self.worker.overview(&self.recents);
@@ -766,12 +819,16 @@ impl RapidGit {
                 if e.kind != ErrorKind::NotMerged {
                     self.pending_delete = None;
                 }
+                if e.kind == ErrorKind::Conflict {
+                    // C'est là que les fichiers se corrigent.
+                    self.apply(Action::Tab(Tab::Changes));
+                }
                 self.set_error(e, Some(kind));
             }
         }
         if let Some(open) = &self.open {
             if open.history_loaded && !matches!(kind, JobKind::Ignore | JobKind::Discard | JobKind::Stash | JobKind::Resolve | JobKind::Take) {
-                self.worker.log(self.session, &open.repo);
+                self.worker.log(self.session, &open.repo, &open.scope);
             }
             if matches!(kind, JobKind::Switch | JobKind::CreateBranch | JobKind::DeleteBranch | JobKind::Fetch | JobKind::Pull | JobKind::Merge | JobKind::CheckoutPr) {
                 self.worker.branches(self.session, &open.repo);
@@ -847,7 +904,7 @@ impl RapidGit {
                 Operation::None => open.checked_count > 0 && has_message,
                 // Une fusion peut n'avoir rien changé de notre côté, et git
                 // fournit un message par défaut.
-                Operation::Merge => open.status.unresolved() == 0,
+                Operation::Merge | Operation::CherryPick | Operation::Revert => open.status.unresolved() == 0,
                 Operation::Other => false,
             }
     }
@@ -988,7 +1045,8 @@ impl RapidGit {
                 self.start(Job::Discard { entries, unborn });
             }
             Action::Switch { name, remote } => self.start(Job::Switch { name, remote }),
-            Action::CreateBranch(name) => self.start(Job::CreateBranch(name)),
+            Action::CreateBranch { name, at } => self.start(Job::CreateBranch { name, at }),
+            Action::CreateTag { name, id } => self.start(Job::CreateTag { name, id }),
             Action::DeleteBranch { name, force } => {
                 self.pending_delete = Some(name.clone());
                 self.start(Job::DeleteBranch { name, force });
@@ -1012,7 +1070,17 @@ impl RapidGit {
                 }
             }
             Action::Take { entry, take } => self.start(Job::Take { entry, take }),
-            Action::AbortMerge => self.start(Job::AbortMerge),
+            Action::Abort => {
+                if let Some(op) = self.open.as_ref().map(|o| o.status.operation) {
+                    self.start(Job::Abort(op));
+                }
+            }
+            Action::CherryPick(id) => self.start(Job::CherryPick(id)),
+            Action::Revert(id) => self.start(Job::Revert(id)),
+            Action::History(scope) => {
+                self.show_scope(scope);
+                self.apply(Action::Tab(Tab::History));
+            }
             Action::UndoCommit(id) => self.start(Job::UndoCommit(id)),
             Action::LoadPrs => self.load_prs(),
             Action::AskPr => {
@@ -1078,6 +1146,7 @@ impl RapidGit {
     fn undoable(&self) -> Option<&str> {
         let open = self.open.as_ref()?;
         let calm = self.running.is_none() && open.status.operation == Operation::None && !open.amend;
+        let calm = calm && open.scope == Scope::Head;
         open.history.first().filter(|c| calm && c.local_only).map(|c| c.id.as_str())
     }
 
@@ -1097,10 +1166,10 @@ impl RapidGit {
                 None => entries.push(e.clone()),
             }
         }
-        if open.status.operation == Operation::Merge {
+        if open.status.operation.finishable() {
             let unselected = open.status.entries.iter().zip(&open.checked).filter(|(_, c)| !**c).map(|(e, _)| e);
             if let Some(e) = missing_from_merge(unselected) {
-                self.set_error(format!("{} fait partie de la fusion : coche-le pour committer.", e.name).into(), None);
+                self.set_error(format!("{} en fait partie : coche-le pour terminer {}.", e.name, op_name(open.status.operation)).into(), None);
                 return;
             }
         }
@@ -1423,7 +1492,7 @@ mod tests {
         assert_eq!(open(&app).rows[0], Row::Title(Group::ToReview, 1));
         assert!(app.can_commit());
 
-        app.apply(Action::AbortMerge);
+        app.apply(Action::Abort);
         wait(&mut app, |a| a.running.is_none() && !a.status_pending);
         assert!(app.error.is_none());
         assert_eq!(open(&app).rows, [Row::File(0)]);
@@ -1448,5 +1517,36 @@ mod tests {
         assert_eq!(open(&app).status.entries.len(), 1);
         assert_eq!(draft(&app), "ajout");
         assert_eq!(app.drafts[&open(&app).repo.root].body, "détail");
+    }
+
+    #[test]
+    fn un_cherry_pick_en_conflit_se_termine_dans_l_app() {
+        let t = tempfile::tempdir().unwrap();
+        let mut app = merging(t.path());
+        git(t.path(), &["merge", "--abort"]);
+        refresh(&mut app);
+        app.apply(Action::History(Scope::Branch { name: "autre".into(), remote: false }));
+        wait(&mut app, |a| open(a).history_read);
+        assert_eq!(open(&app).tab, Tab::History);
+        let [commit] = &open(&app).history[..] else { panic!("{:?}", open(&app).history) };
+        assert_eq!((commit.summary.as_str(), app.undoable()), ("autre", None));
+
+        app.apply(Action::CherryPick(commit.id.clone()));
+        wait(&mut app, |a| a.running.is_none() && !a.status_pending);
+        assert_eq!(app.error.as_ref().unwrap().0.kind, ErrorKind::Conflict);
+        assert_eq!(open(&app).tab, Tab::Changes);
+        assert_eq!(open(&app).status.operation, Operation::CherryPick);
+        assert!(!app.can_commit());
+        std::fs::write(t.path().join("b"), "3\n").unwrap();
+        refresh(&mut app);
+        assert!(app.can_commit());
+        app.apply(Action::Commit);
+        wait(&mut app, |a| a.running.is_none() && !a.status_pending);
+        assert!(app.error.is_none());
+        assert_eq!(open(&app).rows, [Row::File(0)]);
+
+        app.apply(Action::History(Scope::Head));
+        wait(&mut app, |a| open(a).history_read);
+        assert_eq!(open(&app).history[0].summary, "autre");
     }
 }

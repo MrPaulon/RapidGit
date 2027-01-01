@@ -11,7 +11,7 @@ use super::widgets::{
     Check, Look, change_mark, checkbox, count, dots_menu, file_label, hover_name, one_line,
     search_field, wide_button,
 };
-use super::{Action, MANY_UNTRACKED, Open, ROW, RapidGit, Row, Tab};
+use super::{Action, MANY_UNTRACKED, Open, ROW, RapidGit, Row, Tab, op_name};
 use crate::git::{Change, Entry, IgnoreKind, Operation, Take, ignore_pattern};
 use crate::worker::JobKind;
 
@@ -48,7 +48,7 @@ impl RapidGit {
 
         Panel::bottom("commit").frame(Frame::new().fill(p.panel).inner_margin(Margin::same(14))).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
-            let merge = open.status.operation == Operation::Merge;
+            let merge = open.status.operation.finishable();
             ui.add_enabled_ui(!committing, |ui| {
                 let prepared = open.status.merge_summary.as_deref();
                 let hint = if merge { prepared.unwrap_or("Résumé (facultatif)") } else { "Résumé du commit" };
@@ -92,7 +92,7 @@ impl RapidGit {
             let n = open.checked_count;
             let label = match open.status.operation {
                 _ if committing => "Commit en cours…".to_owned(),
-                Operation::Merge => "Terminer la fusion".to_owned(),
+                op if op.finishable() => format!("Terminer {}", op_name(op)),
                 _ if open.amend && n == 0 => "Modifier le message".to_owned(),
                 _ if open.amend => "Modifier le dernier commit".to_owned(),
                 _ if n == 0 => "Committer".to_owned(),
@@ -110,7 +110,7 @@ impl RapidGit {
             if ui.add(search_field(&mut open.filter, "Filtrer les fichiers", p)).changed() {
                 open.refilter();
             }
-            if open.status.operation == Operation::Merge {
+            if open.status.operation.finishable() {
                 return;
             }
             let shown = open.visible.len();
@@ -167,7 +167,7 @@ impl RapidGit {
             }
         });
 
-        let merging = open.status.operation == Operation::Merge;
+        let merging = open.status.operation.finishable();
         let selected = open.selected_index();
         let mut toggled: Option<(usize, bool)> = None;
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -184,7 +184,7 @@ impl RapidGit {
                     Row::File(i) => i,
                     Row::Title(group, n) => {
                         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-                        let text = format!("{}, {}", group.title(), count(n, "fichier"));
+                        let text = format!("{}, {}", group.title(open.status.operation), count(n, "fichier"));
                         let text = one_line(ui, &text, medium(12.5), p.dim, rect.width() - 28.0);
                         let at = rect.left_bottom() + vec2(14.0, -6.0 - text.size().y);
                         ui.painter().galley(at, text, p.dim);
@@ -279,7 +279,7 @@ fn commit_hint(open: &Open, ready: bool, no_summary: bool) -> String {
     }
     match open.status.unresolved() {
         0 => {}
-        _ if open.status.operation != Operation::Merge => {}
+        _ if !open.status.operation.finishable() => {}
         1 => return "Possible quand le dernier fichier sera corrigé.".into(),
         n => return format!("Possible quand les {n} fichiers seront corrigés."),
     }

@@ -8,8 +8,8 @@ use super::dialogs::Dialog;
 use super::icons::{Icon, icon, logo, paint_icon};
 use super::theme::{medium, palette, semibold};
 use super::widgets::{Look, button, dots_menu, picker, relative_time, repo_name, search_field};
-use super::{Action, RapidGit};
-use crate::git::{ErrorKind, Operation};
+use super::{Action, RapidGit, op_name};
+use crate::git::{Branch, ErrorKind, Operation, Scope};
 use crate::worker::{JobKind, Pick};
 
 impl RapidGit {
@@ -180,7 +180,7 @@ impl RapidGit {
             ui.set_min_width(320.0);
             ui.add(search_field(&mut open.branch_filter, "Filtrer les branches", p));
             if ui.add_enabled(idle && !open.status.unborn, Button::new("Nouvelle branche…")).clicked() {
-                actions.push(Action::Dialog(Dialog::NewBranch { name: String::new(), focus: true }));
+                actions.push(Action::Dialog(Dialog::NewBranch { name: String::new(), focus: true, at: None }));
                 ui.close();
             }
             let can_merge = idle && !open.status.unborn && open.status.operation == Operation::None;
@@ -205,8 +205,9 @@ impl RapidGit {
                         ui.close();
                     }
                     if !b.current {
+                        let r = r.on_hover_text("Clic droit : voir ses commits, fusionner, supprimer");
                         r.context_menu(|ui| {
-                            merge_item(ui, can_merge, &b.name, actions);
+                            other_branch_menu(ui, can_merge, b, actions);
                             if ui.button("Supprimer…").clicked() {
                                 actions.push(Action::Dialog(Dialog::DeleteBranch { name: b.name.clone(), force: false }));
                                 ui.close();
@@ -227,12 +228,12 @@ impl RapidGit {
                     for b in remote {
                         let r = ui
                             .add_enabled(idle, Button::selectable(false, &b.name).min_size(vec2(ui.available_width(), 0.0)))
-                            .on_hover_text("Crée une branche locale qui la suit");
+                            .on_hover_text("Crée une branche locale qui la suit. Clic droit : voir ses commits, fusionner");
                         if r.clicked() {
                             actions.push(Action::Switch { name: b.name.clone(), remote: true });
                             ui.close();
                         }
-                        r.context_menu(|ui| merge_item(ui, can_merge, &b.name, actions));
+                        r.context_menu(|ui| other_branch_menu(ui, can_merge, b, actions));
                     }
                 }
                 if open.branches.is_empty() {
@@ -299,20 +300,23 @@ impl RapidGit {
             (Operation::None, _) => return,
             (Operation::Merge, Some(name)) => format!("Fusion de {name} en cours."),
             (Operation::Merge, None) => "Fusion en cours.".to_owned(),
-            (Operation::Other, _) => "Rebase ou cherry-pick en cours.".to_owned(),
+            (Operation::CherryPick, _) => "Cherry-pick en cours.".to_owned(),
+            (Operation::Revert, _) => "Revert en cours.".to_owned(),
+            (Operation::Other, _) => "Rebase ou série de commits en cours.".to_owned(),
         };
-        let merging = status.operation == Operation::Merge;
+        let merging = status.operation.finishable();
+        let the = op_name(status.operation);
         let detail = match status.unresolved() {
             _ if !merging => "Termine-le dans le terminal.".to_owned(),
-            0 => "Tu peux la terminer.".to_owned(),
+            0 => format!("Tu peux terminer {the}."),
             1 => "1 fichier reste à corriger.".to_owned(),
             n => format!("{n} fichiers restent à corriger."),
         };
         let idle = self.running.is_none();
         Panel::top("operation").frame(frame(p.hunk_bg)).show(ui, |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if merging && button(ui, Look::Plain, idle, "Abandonner la fusion…").clicked() {
-                    actions.push(Action::Dialog(Dialog::AbortMerge));
+                if merging && button(ui, Look::Plain, idle, format!("Abandonner {the}…")).clicked() {
+                    actions.push(Action::Dialog(Dialog::Abort));
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let (mark, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
@@ -325,9 +329,14 @@ impl RapidGit {
     }
 }
 
-fn merge_item(ui: &mut Ui, enabled: bool, name: &str, actions: &mut Vec<Action>) {
-    if ui.add_enabled(enabled, Button::new("Fusionner dans la branche actuelle…")).clicked() {
-        actions.push(Action::Dialog(Dialog::Merge { filter: String::new(), name: Some(name.to_owned()) }));
+fn other_branch_menu(ui: &mut Ui, can_merge: bool, branch: &Branch, actions: &mut Vec<Action>) {
+    let commits = ui.button("Voir ses commits").on_hover_text("Ceux que la branche actuelle n'a pas, pour en reprendre un");
+    if commits.clicked() {
+        actions.push(Action::History(Scope::Branch { name: branch.name.clone(), remote: branch.remote }));
+        ui.close();
+    }
+    if ui.add_enabled(can_merge, Button::new("Fusionner dans la branche actuelle…")).clicked() {
+        actions.push(Action::Dialog(Dialog::Merge { filter: String::new(), name: Some(branch.name.clone()) }));
         ui.close();
     }
 }

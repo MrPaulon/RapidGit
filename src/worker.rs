@@ -11,7 +11,7 @@ use eframe::egui;
 use crate::conflict::Side;
 use crate::diff::Diff;
 use crate::forge::{Gh, Host, NewPr, Prs, RemoteRepo, Site};
-use crate::git::{self, Branch, Canceller, Commit, Entry, Fingerprint, GitError, Operation, Partial, Repo, RepoPath, Result, Status, Take};
+use crate::git::{self, Branch, Canceller, Commit, Entry, Fingerprint, GitError, Operation, Partial, Repo, RepoPath, Result, Scope, Status, Take};
 use crate::highlight;
 
 /// Nombre de commits lus pour l'historique.
@@ -40,12 +40,15 @@ pub enum Job {
     Commit(CommitRequest),
     Discard { entries: Vec<Entry>, unborn: bool },
     Switch { name: String, remote: bool },
-    CreateBranch(String),
+    CreateBranch { name: String, at: Option<String> },
+    CreateTag { name: String, id: String },
     DeleteBranch { name: String, force: bool },
     Stash,
     StashPop,
-    AbortMerge,
+    Abort(Operation),
     UndoCommit(String),
+    CherryPick(String),
+    Revert(String),
     Merge(String),
     CreatePr(NewPr),
     CheckoutPr(u32),
@@ -66,11 +69,14 @@ pub enum JobKind {
     Discard,
     Switch,
     CreateBranch,
+    CreateTag,
     DeleteBranch,
     Stash,
     StashPop,
-    AbortMerge,
+    Abort,
     UndoCommit,
+    CherryPick,
+    Revert,
     Merge,
     CreatePr,
     CheckoutPr,
@@ -109,7 +115,10 @@ impl JobKind {
             JobKind::DeleteBranch => "Suppression de branche",
             JobKind::Stash => "Mise de côté",
             JobKind::StashPop => "Réapplication",
-            JobKind::AbortMerge => "Abandon de la fusion",
+            JobKind::Abort => "Abandon",
+            JobKind::CherryPick => "Cherry-pick",
+            JobKind::Revert => "Revert",
+            JobKind::CreateTag => "Création du tag",
             JobKind::UndoCommit => "Annulation du commit",
             JobKind::Merge => "Fusion",
             JobKind::CreatePr => "Création de la PR",
@@ -135,7 +144,10 @@ impl JobKind {
             JobKind::DeleteBranch => "Branche supprimée",
             JobKind::Stash => "Changements mis de côté",
             JobKind::StashPop => "Changements réappliqués",
-            JobKind::AbortMerge => "Fusion abandonnée",
+            JobKind::Abort => "Opération abandonnée",
+            JobKind::CherryPick => "Commit repris dans la branche actuelle",
+            JobKind::Revert => "Commit défait par un nouveau commit",
+            JobKind::CreateTag => "Tag créé",
             JobKind::UndoCommit => "Commit annulé, ses changements sont conservés",
             JobKind::Merge => "Branche fusionnée",
             JobKind::CreatePr => "PR créée",
@@ -159,11 +171,14 @@ impl Job {
             Job::Commit(_) => JobKind::Commit,
             Job::Discard { .. } => JobKind::Discard,
             Job::Switch { .. } => JobKind::Switch,
-            Job::CreateBranch(_) => JobKind::CreateBranch,
+            Job::CreateBranch { .. } => JobKind::CreateBranch,
             Job::DeleteBranch { .. } => JobKind::DeleteBranch,
             Job::Stash => JobKind::Stash,
             Job::StashPop => JobKind::StashPop,
-            Job::AbortMerge => JobKind::AbortMerge,
+            Job::Abort(_) => JobKind::Abort,
+            Job::CherryPick(_) => JobKind::CherryPick,
+            Job::Revert(_) => JobKind::Revert,
+            Job::CreateTag { .. } => JobKind::CreateTag,
             Job::UndoCommit(_) => JobKind::UndoCommit,
             Job::Merge(_) => JobKind::Merge,
             Job::CreatePr(_) => JobKind::CreatePr,
@@ -193,7 +208,7 @@ pub enum Event {
     /// Dépôts GitHub que l'on peut cloner.
     RemoteRepos(Result<Vec<RemoteRepo>>),
     Branches { session: u64, result: Result<Vec<Branch>> },
-    Log { session: u64, result: Result<Vec<Commit>> },
+    Log { session: u64, scope: Scope, result: Result<Vec<Commit>> },
     Show { session: u64, id: String, result: Result<(String, Diff)> },
     LastMessage { session: u64, result: Result<String> },
     /// Message du commit que l'on vient d'annuler.
@@ -364,9 +379,9 @@ impl Worker {
         self.query(move || Event::Branches { session, result: repo.branches() });
     }
 
-    pub fn log(&self, session: u64, repo: &Repo) {
-        let repo = repo.clone();
-        self.query(move || Event::Log { session, result: repo.log(LOG_LIMIT) });
+    pub fn log(&self, session: u64, repo: &Repo, scope: &Scope) {
+        let (repo, scope) = (repo.clone(), scope.clone());
+        self.query(move || Event::Log { session, result: repo.log(&scope, LOG_LIMIT), scope });
     }
 
     pub fn last_message(&self, session: u64, repo: &Repo) {
@@ -419,11 +434,14 @@ impl Worker {
                     }
                     Job::Discard { entries, unborn } => repo.discard(&entries, unborn),
                     Job::Switch { name, remote } => repo.switch(&name, remote),
-                    Job::CreateBranch(name) => repo.create_branch(&name),
+                    Job::CreateBranch { name, at } => repo.create_branch(&name, at.as_deref()),
+                    Job::CreateTag { name, id } => repo.create_tag(&name, &id),
                     Job::DeleteBranch { name, force } => repo.delete_branch(&name, force),
                     Job::Stash => repo.stash(),
                     Job::StashPop => repo.stash_pop(),
-                    Job::AbortMerge => repo.abort_merge(),
+                    Job::Abort(op) => repo.abort(op),
+                    Job::CherryPick(id) => repo.cherry_pick(&id),
+                    Job::Revert(id) => repo.revert(&id),
                     Job::UndoCommit(id) => {
                         repo.undo_commit(&id).map(|message| out.send(Event::Undone { session, message }))
                     }

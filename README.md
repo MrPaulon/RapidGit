@@ -34,7 +34,10 @@ bureau (X11 ou Wayland, OpenGL, fontconfig, GTK 3).
   dossier) ;
 - **branches** : changer, créer, supprimer, suivre une branche distante ;
 - **historique** : commits à pousser d'un côté, déjà poussés de l'autre, avec le
-  message et le diff de chacun ; annuler le dernier s'il n'est pas poussé ;
+  message et le diff de chacun ; annuler le dernier s'il n'est pas poussé,
+  défaire un commit (revert), créer une branche ou un tag dessus ;
+- **cherry-pick** : clic droit sur une branche, « Voir ses commits », puis
+  reprendre celui que tu veux ;
 - mettre de côté et réappliquer les changements (stash) ;
 - fetch, pull, push, publication d'une nouvelle branche, push forcé protégé
   (`--force-with-lease --force-if-includes`), annulation, fetch automatique toutes les 10 minutes ;
@@ -44,7 +47,8 @@ bureau (X11 ou Wayland, OpenGL, fontconfig, GTK 3).
   création s'ouvre dans le navigateur ;
 - **fusions** : fusionner une branche, régler chaque conflit dans l'application
   (version actuelle, entrante ou les deux), fichiers à corriger regroupés, commit de fusion une fois les
-  conflits réglés, ou abandon de la fusion ;
+  conflits réglés, ou abandon. Un cherry-pick ou un revert en conflit se règle de
+  la même façon ;
 - en cas d'erreur, la suite logique est proposée : pull après un push refusé,
   stash quand des changements bloquent, etc. ;
 - brouillons de commit conservés d'une session à l'autre ;

@@ -9,7 +9,7 @@ use super::theme::{medium, palette};
 use super::widgets::{
     Look, centered_message, count, dots_menu, hover_name, icon_button, line_counts, low_button, path_job, search_field,
 };
-use super::{Action, RapidGit, Tab};
+use super::{Action, RapidGit, Tab, op_name};
 use crate::git::{Change, Operation};
 
 const HEADER_MARGIN: Margin = Margin { left: 16, right: 10, top: 0, bottom: 0 };
@@ -87,14 +87,15 @@ impl RapidGit {
         let p = palette(ui);
         let Some(open) = &mut self.open else { return };
         let Some(entry) = open.selected_entry().cloned() else {
+            let op = open.status.operation;
             let (title, detail) = if !open.loaded {
-                ("Lecture du dépôt…", "")
-            } else if open.status.operation == Operation::Merge {
-                ("Fusion prête", "Tous les conflits sont réglés : committe pour la terminer.")
+                ("Lecture du dépôt…", String::new())
+            } else if op.finishable() {
+                ("Tous les conflits sont réglés", format!("Committe pour terminer {}.", op_name(op)))
             } else {
-                ("Tout est committé", "Les fichiers que tu modifies apparaîtront ici.")
+                ("Tout est committé", "Les fichiers que tu modifies apparaîtront ici.".to_owned())
             };
-            centered_message(ui, title, detail);
+            centered_message(ui, title, &detail);
             return;
         };
         let lines_ok = entry.supports_lines() && open.status.operation == Operation::None;

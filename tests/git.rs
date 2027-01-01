@@ -358,8 +358,8 @@ fn branches_creation_changement_suppression() {
     let repo = init(t.path());
     fs::write(t.path().join("a"), "1\n").unwrap();
     commit_all(&repo, "base");
-    assert!(repo.create_branch("pas valide..").unwrap_err().contains("pas un nom"));
-    repo.create_branch("essai").unwrap();
+    assert!(repo.create_branch("pas valide..", None).unwrap_err().contains("pas un nom"));
+    repo.create_branch("essai", None).unwrap();
     fs::write(t.path().join("a"), "2\n").unwrap();
     commit_all(&repo, "sur essai");
     let names: Vec<_> = repo.branches().unwrap().into_iter().map(|b| (b.name, b.current)).collect();
@@ -373,7 +373,7 @@ fn branches_creation_changement_suppression() {
     assert!(repo.branches().unwrap().iter().all(|b| b.name != "essai"));
 
     // Changement de branche qui écraserait un fichier modifié.
-    repo.create_branch("autre").unwrap();
+    repo.create_branch("autre", None).unwrap();
     fs::write(t.path().join("a"), "3\n").unwrap();
     commit_all(&repo, "sur autre");
     fs::write(t.path().join("a"), "local\n").unwrap();
@@ -420,7 +420,7 @@ fn erreurs_de_stash_pop() {
     let repo = init(t.path());
     fs::write(t.path().join("a"), "1\n").unwrap();
     commit_all(&repo, "base");
-    let err = repo.create_branch("main").unwrap_err();
+    let err = repo.create_branch("main", None).unwrap_err();
     assert!(err.contains("Une branche de ce nom existe déjà"), "{err}");
 
     fs::write(t.path().join("neuf"), "n\n").unwrap();
@@ -449,7 +449,7 @@ fn historique_et_contenu_d_un_commit() {
     fs::write(a.join("f.txt"), "2\n").unwrap();
     fs::write(a.join("été.txt"), "g\n").unwrap();
     commit_all(&repo, "deuxième\n\ncorps");
-    let log = repo.log(10).unwrap();
+    let log = repo.log(&Scope::Head, 10).unwrap();
     assert_eq!(log.iter().map(|c| (c.summary.as_str(), c.local_only)).collect::<Vec<_>>(), [("deuxième", true), ("premier", false)]);
     let (message, diff) = repo.show(&log[0].id).unwrap();
     assert_eq!(message, "deuxième\n\ncorps");
@@ -558,7 +558,7 @@ fn abandonner_une_fusion() {
     fs::write(a.join("f.txt"), "corrigé\n").unwrap();
     assert_eq!(ra.status(false).unwrap().unresolved(), 0);
 
-    ra.abort_merge().unwrap();
+    ra.abort(Operation::Merge).unwrap();
     let st = ra.status(false).unwrap();
     assert_eq!(st.operation, Operation::None);
     assert_eq!(st.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a-part.txt"]);
@@ -566,7 +566,7 @@ fn abandonner_une_fusion() {
     assert_eq!(fs::read_to_string(a.join("a-part.txt")).unwrap(), "2\n");
     assert!(!a.join("libre.txt").exists());
     assert_eq!(sh(&a, &["rev-parse", "HEAD"]), head);
-    assert!(ra.abort_merge().is_err());
+    assert!(ra.abort(Operation::Merge).is_err());
 }
 
 #[test]
@@ -596,7 +596,7 @@ fn fusionner_une_branche() {
     let write = |name: &str, text: &str| fs::write(t.path().join(name), text).unwrap();
     write("f.txt", "0\n");
     commit_all(&repo, "départ");
-    repo.create_branch("autre").unwrap();
+    repo.create_branch("autre", None).unwrap();
     write("g.txt", "1\n");
     commit_all(&repo, "autre");
     repo.switch("main", false).unwrap();
@@ -625,7 +625,7 @@ fn proposer_le_texte_d_une_pr() {
     let t = tempfile::tempdir().unwrap();
     let (a, _) = pair(t.path());
     let repo = Repo::open(&a).unwrap();
-    repo.create_branch("moi/ajout-de_tri").unwrap();
+    repo.create_branch("moi/ajout-de_tri", None).unwrap();
     let empty = (String::new(), String::new());
     assert_eq!(repo.describe_pr("main").unwrap(), empty);
     assert_eq!(repo.describe_pr("inconnue").unwrap(), empty);
@@ -647,7 +647,7 @@ fn pull_requests() {
     let dir = &repo.root;
     fs::write(dir.join("f.txt"), "1\n").unwrap();
     commit_all(&repo, "premier");
-    repo.create_branch("tri").unwrap();
+    repo.create_branch("tri", None).unwrap();
     sh(dir, &["remote", "add", "origin", "git@github.com:Moi/projet.git"]);
     let track = |merge: &str| {
         sh(dir, &["config", "branch.tri.remote", "origin"]);
@@ -699,7 +699,7 @@ fn regler_les_conflits() {
     write("f.txt", &format!("0\n{middle}0\n"));
     write("supprime.txt", "0\n");
     commit_all(&repo, "départ");
-    repo.create_branch("autre").unwrap();
+    repo.create_branch("autre", None).unwrap();
     write("f.txt", &format!("là\n{middle}là\n"));
     fs::remove_file(t.path().join("supprime.txt")).unwrap();
     commit_all(&repo, "autre");
@@ -806,4 +806,110 @@ fn depots_github_a_cloner() {
         let repos = gh.repos(t.path(), &Canceller::default()).unwrap();
         assert_eq!((repos[0].name.as_str(), repos[0].url.as_str(), repos[0].private), ("moi/a", url, true));
     }
+}
+
+#[test]
+fn reprendre_et_defaire_un_commit() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(t.path());
+    let write = |name: &str, text: &str| fs::write(t.path().join(name), text).unwrap();
+    let head = || sh(t.path(), &["rev-parse", "HEAD"]);
+    write("f", "0\n");
+    commit_all(&repo, "départ");
+    repo.create_branch("autre", None).unwrap();
+    write("g", "1\n");
+    commit_all(&repo, "ajoute g");
+    sh(t.path(), &["commit", "-q", "--amend", "--no-edit", "--author=Autre <autre@example.com>"]);
+    write("f", "autre\n");
+    commit_all(&repo, "change f");
+    let other = Scope::Branch { name: "autre".into(), remote: false };
+    assert!(repo.log(&other, 10).unwrap().is_empty());
+    repo.switch("main", false).unwrap();
+    write("f", "ici\n");
+    commit_all(&repo, "f ici");
+
+    let log = repo.log(&other, 10).unwrap();
+    assert_eq!(log.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["change f", "ajoute g"]);
+    let (change_f, add_g) = (&log[0].id, &log[1].id);
+
+    write("libre", "1\n");
+    repo.cherry_pick(add_g).unwrap();
+    assert_eq!(files_in_head(t.path()), "A\tg");
+    assert_eq!(repo.log(&other, 10).unwrap().len(), 1);
+    let before = head();
+    assert!(repo.cherry_pick(add_g).unwrap_err().contains("contient déjà"));
+    assert_eq!((repo.status(false).unwrap().operation, head()), (Operation::None, before.clone()));
+
+    assert_eq!(repo.cherry_pick(change_f).unwrap_err().kind, ErrorKind::Conflict);
+    let st = repo.status(false).unwrap();
+    assert_eq!((st.operation, st.unresolved()), (Operation::CherryPick, 1));
+    assert_eq!((st.merge_summary.as_deref(), st.merge_source()), (Some("change f"), None));
+    assert!(repo.revert(add_g).unwrap_err().contains("opération en cours"));
+    repo.abort(st.operation).unwrap();
+    let st = repo.status(false).unwrap();
+    assert_eq!((st.operation, st.entries.len(), head()), (Operation::None, 1, before));
+
+    repo.cherry_pick(change_f).unwrap_err();
+    write("f", "les deux\n");
+    let st = repo.status(false).unwrap();
+    repo.commit(&pick(&st, &["f"]), false, "", "", st.operation).unwrap();
+    assert_eq!(sh(t.path(), &["log", "-1", "--format=%B"]), "change f");
+    assert_eq!(files_in_head(t.path()), "M\tf");
+    assert_eq!(repo.status(false).unwrap().operation, Operation::None);
+
+    repo.revert(&repo.log(&Scope::Head, 10).unwrap()[1].id).unwrap();
+    assert!(!t.path().join("g").exists());
+    assert_eq!(sh(t.path(), &["log", "-1", "--format=%an"]), "Test");
+    let first = repo.log(&Scope::Head, 10).unwrap()[3].id.clone();
+    assert_eq!(repo.revert(&first).unwrap_err().kind, ErrorKind::Conflict);
+    let st = repo.status(false).unwrap();
+    assert_eq!(st.operation, Operation::Revert);
+    repo.abort(st.operation).unwrap();
+    assert_eq!(fs::read_to_string(t.path().join("libre")).unwrap(), "1\n");
+
+    write("f", "pas committé\n");
+    sh(t.path(), &["add", "f"]);
+    assert_eq!(repo.cherry_pick(change_f).unwrap_err().kind, ErrorKind::WouldOverwrite);
+    assert_eq!(repo.status(false).unwrap().operation, Operation::None);
+}
+
+#[test]
+fn un_cherry_pick_en_conflit_garde_l_auteur() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(t.path());
+    let write = |text: &str| fs::write(t.path().join("f"), text).unwrap();
+    write("0\n");
+    commit_all(&repo, "départ");
+    repo.create_branch("autre", None).unwrap();
+    write("1\n");
+    commit_all(&repo, "un");
+    sh(t.path(), &["commit", "-q", "--amend", "--no-edit", "--author=Autre <autre@example.com>"]);
+    repo.switch("main", false).unwrap();
+    write("2\n");
+    commit_all(&repo, "deux");
+    repo.cherry_pick("autre").unwrap_err();
+    write("3\n");
+    let st = repo.status(false).unwrap();
+    repo.commit(&st.entries, true, "mon texte", "", st.operation).unwrap();
+    assert_eq!(sh(t.path(), &["log", "-1", "--format=%an %s"]), "Autre mon texte");
+}
+
+#[test]
+fn branche_et_tag_sur_un_commit() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = init(t.path());
+    for n in ["1", "2"] {
+        fs::write(t.path().join("f"), n).unwrap();
+        commit_all(&repo, n);
+    }
+    let first = repo.log(&Scope::Head, 10).unwrap()[1].id.clone();
+    repo.create_tag("v1", &first).unwrap();
+    assert!(repo.create_tag("v1", &first).unwrap_err().starts_with("Un tag de ce nom existe déjà"));
+    for bad in ["-d", "a b", ""] {
+        assert!(repo.create_tag(bad, &first).unwrap_err().contains("valide"), "{bad}");
+    }
+    assert_eq!(repo.log(&Scope::Head, 10).unwrap()[1].tags, ["v1"]);
+    repo.create_branch("ancienne", Some(&first)).unwrap();
+    assert_eq!(sh(t.path(), &["rev-parse", "HEAD"]), first);
+    assert_eq!(repo.status(false).unwrap().branch.as_deref(), Some("ancienne"));
 }

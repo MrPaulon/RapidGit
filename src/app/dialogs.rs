@@ -6,18 +6,20 @@ use super::clone::clone_dialog;
 use super::pulls::new_pr;
 use super::theme::palette;
 use super::widgets::{Look, button, search_field};
-use super::{Action, RapidGit};
+use super::{Action, RapidGit, op_name};
 use crate::git::{Branch, Change, Entry, Take};
 
 pub enum Dialog {
     Discard(Vec<Entry>),
-    NewBranch { name: String, focus: bool },
+    /// `at` : identifiant et identifiant court du commit de départ.
+    NewBranch { name: String, focus: bool, at: Option<(String, String)> },
+    NewTag { name: String, focus: bool, id: String, short: String },
     DeleteBranch { name: String, force: bool },
     ForcePush,
     /// Choix de la branche à fusionner dans l'actuelle.
     Merge { filter: String, name: Option<String> },
     Take { entry: Entry, take: Take },
-    AbortMerge,
+    Abort,
     /// Son contenu est dans `RapidGit::clone`.
     Clone,
     /// Son contenu est dans `Open::pr_form`.
@@ -32,6 +34,7 @@ impl RapidGit {
         let conflicts = self.open.as_ref().map_or(0, |o| {
             o.status.entries.iter().filter(|e| e.change == Change::Conflicted).count()
         });
+        let operation = self.open.as_ref().map(|o| o.status.operation).unwrap_or_default();
         let form = self.open.as_mut().and_then(|o| o.pr_form.take());
         let (form_branch, mut form) = form.unzip();
         let (branches, dirty) = match (&self.open, &*dialog) {
@@ -73,24 +76,32 @@ impl RapidGit {
                         Choice::Wait => {}
                     }
                 }
-                Dialog::NewBranch { name, focus } => {
+                Dialog::NewBranch { name, focus, at } => {
                     ui.heading("Nouvelle branche");
-                    ui.label(RichText::new(format!("Elle part de {branch}, et tes changements te suivent.")).color(p.dim));
-                    ui.add_space(6.0);
-                    let field = ui.add(TextEdit::singleline(name).hint_text("nom-de-la-branche").margin(Margin::symmetric(10, 7)).desired_width(f32::INFINITY));
-                    if std::mem::take(focus) {
-                        field.request_focus();
-                    }
-                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    let ok = !name.trim().is_empty();
-                    match choices(ui, Look::Primary, ok, "Créer et y passer", "Annuler") {
-                        Choice::Cancel => close = true,
-                        choice => {
-                            if choice == Choice::Confirm || (enter && ok) {
-                                actions.push(Action::CreateBranch(name.trim().to_owned()));
-                                close = true;
-                            }
+                    let from = at.as_ref().map_or(branch, |(_, short)| format!("du commit {short}"));
+                    let from = if at.is_some() { from } else { format!("de {from}") };
+                    ui.label(RichText::new(format!("Elle part {from}, et tes changements te suivent.")).color(p.dim));
+                    match name_field(ui, name, focus, "nom-de-la-branche", "Créer et y passer") {
+                        Choice::Confirm => {
+                            let at = at.take().map(|(id, _)| id);
+                            actions.push(Action::CreateBranch { name: name.trim().to_owned(), at });
+                            close = true;
                         }
+                        Choice::Cancel => close = true,
+                        Choice::Wait => {}
+                    }
+                }
+                Dialog::NewTag { name, focus, id, short } => {
+                    ui.heading("Nouveau tag");
+                    let text = format!("Sur le commit {short}. Il reste sur ta machine : « git push origin nom-du-tag » le publie.");
+                    ui.label(RichText::new(text).color(p.dim));
+                    match name_field(ui, name, focus, "v1.0.0", "Créer le tag") {
+                        Choice::Confirm => {
+                            actions.push(Action::CreateTag { name: name.trim().to_owned(), id: id.clone() });
+                            close = true;
+                        }
+                        Choice::Cancel => close = true,
+                        Choice::Wait => {}
                     }
                 }
                 Dialog::DeleteBranch { name, force } => {
@@ -194,18 +205,19 @@ impl RapidGit {
                         Choice::Wait => {}
                     }
                 }
-                Dialog::AbortMerge => {
-                    ui.heading("Abandonner la fusion ?");
+                Dialog::Abort => {
+                    let the = op_name(operation);
+                    ui.heading(format!("Abandonner {the} ?"));
                     ui.add_space(6.0);
                     ui.label(match conflicts {
-                        0 => "RapidGit revient à l'état d'avant la fusion. Les corrections déjà faites seront perdues.".to_owned(),
-                        1 => "RapidGit revient à l'état d'avant la fusion. Les corrections déjà faites dans le fichier en conflit seront perdues.".to_owned(),
-                        n => format!("RapidGit revient à l'état d'avant la fusion. Les corrections déjà faites dans les {n} fichiers en conflit seront perdues."),
+                        0 => format!("RapidGit revient à l'état d'avant {the}. Les corrections déjà faites seront perdues."),
+                        1 => format!("RapidGit revient à l'état d'avant {the}. Les corrections déjà faites dans le fichier en conflit seront perdues."),
+                        n => format!("RapidGit revient à l'état d'avant {the}. Les corrections déjà faites dans les {n} fichiers en conflit seront perdues."),
                     });
                     ui.label(RichText::new("Tes commits ne sont pas touchés.").color(p.dim));
-                    match choices(ui, Look::Danger, true, "Abandonner la fusion", "Continuer la fusion") {
+                    match choices(ui, Look::Danger, true, &format!("Abandonner {the}"), &format!("Continuer {the}")) {
                         Choice::Confirm => {
-                            actions.push(Action::AbortMerge);
+                            actions.push(Action::Abort);
                             close = true;
                         }
                         Choice::Cancel => close = true,
@@ -220,6 +232,22 @@ impl RapidGit {
         if close || response.should_close() {
             self.dialog = None;
         }
+    }
+}
+
+/// Champ d'un nom à créer, validé par le bouton ou par Entrée.
+fn name_field(ui: &mut Ui, name: &mut String, focus: &mut bool, hint: &str, confirm: &str) -> Choice {
+    ui.add_space(6.0);
+    let field = TextEdit::singleline(name).hint_text(hint).margin(Margin::symmetric(10, 7));
+    let field = ui.add(field.desired_width(f32::INFINITY));
+    if std::mem::take(focus) {
+        field.request_focus();
+    }
+    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    let ok = !name.trim().is_empty();
+    match choices(ui, Look::Primary, ok, confirm, "Annuler") {
+        Choice::Wait if enter && ok => Choice::Confirm,
+        choice => choice,
     }
 }
 
