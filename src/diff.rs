@@ -59,6 +59,8 @@ pub struct Diff {
     pub lines: Vec<Line>,
     pub added: usize,
     pub removed: usize,
+    /// Fichiers touchés, même ceux d'un diff coupé.
+    pub file_count: usize,
     /// Message affiché à la place du diff (binaire, trop gros, vide…).
     pub message: Option<String>,
     pub truncated: bool,
@@ -311,6 +313,7 @@ impl Diff {
         match kind {
             Kind::Added => self.added += 1,
             Kind::Removed => self.removed += 1,
+            Kind::File => self.file_count += 1,
             _ => {}
         }
         if self.lines.len() >= MAX_LINES {
@@ -562,6 +565,16 @@ fn parse_hunk(line: &str) -> Option<(u32, u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn un_diff_coupe_compte_tous_ses_fichiers() {
+        let file = |name: &str, lines: usize| {
+            format!("diff --git a/{name} b/{name}\n--- /dev/null\n+++ b/{name}\n@@ -0,0 +1,{lines} @@\n{}", "+x\n".repeat(lines))
+        };
+        let d = Diff::parse_multi((file("a", MAX_LINES) + &file("b", 2)).as_bytes());
+        assert!(d.truncated);
+        assert_eq!((d.files.len(), d.file_count, d.added), (1, 2, MAX_LINES + 2));
+    }
 
     #[test]
     fn contenu_qui_ressemble_a_un_en_tete() {

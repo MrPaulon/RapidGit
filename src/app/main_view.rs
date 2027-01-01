@@ -10,6 +10,7 @@ use super::widgets::{
     Look, centered_message, count, dots_menu, hover_name, icon_button, line_counts, low_button, path_job, search_field,
 };
 use super::{Action, RapidGit, Tab, op_name};
+use crate::diff::Diff;
 use crate::git::{Change, Operation, RepoPath};
 
 const HEADER_MARGIN: Margin = Margin { left: 16, right: 10, top: 0, bottom: 0 };
@@ -95,6 +96,7 @@ impl RapidGit {
             centered_message(ui, "", m);
             return;
         }
+        cut_notice(ui, &shown.diff);
         let reset = std::mem::take(&mut open.scroll_diff_to_top);
         self.search_bar(ui);
         let Some((_, shown)) = self.open.as_ref().and_then(|o| o.shown.as_ref()) else { return };
@@ -186,11 +188,7 @@ impl RapidGit {
             centered_message(ui, "", message);
             return;
         }
-        if diff.truncated {
-            Panel::bottom("coupe").frame(Frame::new().inner_margin(Margin::symmetric(14, 6))).show(ui, |ui| {
-                ui.colored_label(p.amber, format!("Seules les {} premières lignes sont affichées.", diff.lines.len()));
-            });
-        }
+        cut_notice(ui, diff);
         let reset = std::mem::take(&mut open.scroll_diff_to_top);
         self.search_bar(ui);
         let Some(open) = &self.open else { return };
@@ -236,4 +234,14 @@ impl RapidGit {
             None => {}
         }
     }
+}
+
+fn cut_notice(ui: &mut Ui, diff: &Diff) {
+    if !diff.truncated {
+        return;
+    }
+    Panel::bottom("coupe").frame(Frame::new().inner_margin(Margin::symmetric(14, 6))).show(ui, |ui| {
+        let text = format!("Seules les {} premières lignes sont affichées : la suite n'est pas visible ici.", diff.lines.len());
+        ui.colored_label(palette(ui).amber, text);
+    });
 }

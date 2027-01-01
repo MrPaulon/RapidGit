@@ -187,7 +187,7 @@ impl RapidGit {
                     ui.label(RichText::new(text).font(medium(13.0)).color(color));
                 }
                 if shown.diff.message.is_none() {
-                    ui.label(dim(count(shown.diff.files.len(), "fichier")));
+                    ui.label(dim(count(shown.diff.file_count, "fichier")));
                     line_counts(ui, shown.diff.added, shown.diff.removed);
                 }
             });

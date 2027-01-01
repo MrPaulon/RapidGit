@@ -85,7 +85,7 @@ impl RapidGit {
                 let dim = |text: String| RichText::new(text).size(13.0).color(p.dim);
                 ui.label(dim(format!("Mis de côté le {}", long_date(&stash.date)))).on_hover_text(relative_time(stash.time));
                 if shown.diff.message.is_none() {
-                    ui.label(dim(count(shown.diff.files.len(), "fichier")));
+                    ui.label(dim(count(shown.diff.file_count, "fichier")));
                     line_counts(ui, shown.diff.added, shown.diff.removed);
                 }
             });

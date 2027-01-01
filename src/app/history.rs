@@ -232,7 +232,7 @@ impl RapidGit {
                     ui.label(dim(long_date(&c.date))).on_hover_text(relative_time(c.time));
                 }
                 if diff.message.is_none() {
-                    ui.label(dim(count(diff.files.len(), "fichier")));
+                    ui.label(dim(count(diff.file_count, "fichier")));
                     line_counts(ui, diff.added, diff.removed);
                 }
                 for tag in commit.iter().flat_map(|c| &c.tags) {
