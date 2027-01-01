@@ -1,6 +1,6 @@
 [package]
 name = "rapidgit"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Client Git de bureau rapide, 100 % Rust natif"
 
